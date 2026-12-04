@@ -53,7 +53,7 @@ LOGO = core.load_logo()
 
 # Bump when the cleaning algorithm changes so hosted-output cache keys refresh
 # (otherwise an improved result would collide with the old cached image).
-ALGO_VERSION = os.environ.get("REBRAND_ALGO_VERSION", "16")  # v16: despeckle pass removes LaMa's residual multicoloured confetti noise on flat backgrounds
+ALGO_VERSION = os.environ.get("REBRAND_ALGO_VERSION", "17")  # v17: decline a watermark removal that would only be partial, rather than shipping a half-erased wordmark
 
 # Optional API-key auth: set REBRAND_API_KEY in the environment to require it.
 API_KEY = os.environ.get("REBRAND_API_KEY")

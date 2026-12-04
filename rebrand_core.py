@@ -373,6 +373,70 @@ def detect_plate_box(img, red):
 WM_TEXT_ZONE_FRAC = float(os.environ.get("REBRAND_WM_TEXT_ZONE_FRAC", "0.80"))
 
 
+def _local_background(gray):
+    """Spatially-varying background estimate, rather than one scalar median — a
+    studio gradient wall shifts brightness across the crop, so text sitting on the
+    lighter side can be closer to the GLOBAL median than to its own surroundings
+    and dodge a single-threshold diff test entirely (seen: "Encar" partly skipped,
+    un-inpainted, on an orange-to-pink gradient background). A large median blur
+    washes out letter-sized strokes while still tracking the gradient's slower
+    variation. Measured on 17 live pickup photos: partial erases fell from 35% to
+    27% on this change alone."""
+    RH, RW = gray.shape[:2]
+    k = min(RH, RW) // 3
+    k = k if k % 2 == 1 else k + 1
+    k = max(15, min(k, 61))
+    if k >= RH or k >= RW:
+        k = max(3, (min(RH, RW) - 1) | 1)
+    return cv2.medianBlur(gray, k)
+
+
+def _wm_text_pixels(reg_gray):
+    """Pixels in the crop that differ from their local background — the watermark
+    strokes, plus whatever car edges share the box. Factored out so the coverage
+    guard below measures against exactly the same pixels the mask is built from."""
+    bg_map = _local_background(reg_gray)
+    return (np.abs(reg_gray.astype(np.int16) - bg_map.astype(np.int16)) > 22).astype(np.uint8) * 255
+
+
+# A watermark removal is only worth doing if it removes MOST of the wordmark.
+# Below this fraction the photo is left alone entirely — see _wm_removal_is_partial.
+WM_MIN_TEXT_COVERAGE = float(os.environ.get("REBRAND_WM_MIN_COVERAGE", "0.80"))
+
+# The wordmark lives in the upper part of the box; the lower part is where the car
+# intrudes. Coverage is judged on that upper band only, so unremoved car edges
+# lower down neither flatter nor condemn the score.
+WM_COVERAGE_BAND_FRAC = float(os.environ.get("REBRAND_WM_COVERAGE_BAND", "0.45"))
+
+
+def _wm_removal_is_partial(reg_gray, keepm):
+    """True when the mask would erase only SOME of the detected wordmark.
+
+    This is the difference between a clean result and a botched-looking one. The
+    guard that drops thick components is correct — a car edge must never be
+    inpainted — but it is all-or-nothing per component, and when a glyph is fused
+    to the car (the roll bar and roof of a pickup routinely touch the "Encar"
+    stroke) the whole blob is discarded and half the wordmark survives. Measured
+    on live pickup photos, 35% of detections came out as a visible half-erase
+    like "Enca" sitting beside a smoothed patch.
+
+    A fully watermarked photo reads as an ordinary listing picture; a half-erased
+    one reads as a bad edit. So where the removal would be partial we decline it
+    and leave the photo untouched — the same fail-safe stance the faint-watermark
+    tail already takes. Separating glyph from car properly needs a detector that
+    understands appearance, not another geometric rule: per-pixel thinness,
+    erode-label-reconstruct and a background-brightness constraint were all tried
+    and each traded the wordmark for the roof line, the pillars or the mirror."""
+    RH = reg_gray.shape[0]
+    band = slice(0, max(4, int(RH * WM_COVERAGE_BAND_FRAC)))
+    txt = _wm_text_pixels(reg_gray)[band] > 0
+    total = int(txt.sum())
+    if total == 0:
+        return False  # nothing detected in the text band; nothing to half-erase
+    kept = int((txt & (keepm[band] > 0)).sum())
+    return (kept / total) < WM_MIN_TEXT_COVERAGE
+
+
 def _watermark_stroke_mask(reg_gray):
     """Which pixels of the watermark-box crop to inpaint. Components are found
     ONCE across the whole crop (preserving true connectivity — see note above),
@@ -385,8 +449,7 @@ def _watermark_stroke_mask(reg_gray):
     RH, RW = reg_gray.shape[:2]
     area_cap = 0.30 * RW * RH
     split = int(RH * WM_TEXT_ZONE_FRAC)
-    bg = int(np.median(reg_gray))
-    txt = (np.abs(reg_gray.astype(np.int16) - bg) > 22).astype(np.uint8) * 255
+    txt = _wm_text_pixels(reg_gray)
     nn, lab, stt, _ = cv2.connectedComponentsWithStats(txt)
     dist = cv2.distanceTransform(txt, cv2.DIST_L2, 3)
     keepm = np.zeros_like(txt)
@@ -421,6 +484,10 @@ def build_mask(img, red, wm_box, plate_box, full_plate=False):
         # (script) and "Encar" (bold) are removed.
         reg = cv2.cvtColor(img[y0:y1, x0:x1], cv2.COLOR_BGR2GRAY)
         keepm = _watermark_stroke_mask(reg)
+        if _wm_removal_is_partial(reg, keepm):
+            # Decline rather than half-erase. The plate below is unaffected and
+            # still gets removed — that path is reliable.
+            keepm = np.zeros_like(keepm)
         # Merge the kept strokes into a contiguous patch so LaMa fills cleanly (a
         # stroke-thin mask leaves coloured residue on smooth walls). Gentle kernels —
         # the car was already dropped above, so this can't grow onto the vehicle.
