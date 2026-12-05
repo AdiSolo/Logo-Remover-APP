@@ -106,8 +106,37 @@ def exists(key: str) -> bool:
         return False
 
 
+def read_public(url: str) -> bytes | None:
+    """The bytes behind one of OUR public URLs, read straight from disk.
+
+    None when `url` is not one of ours, the backend is not local, or the file
+    is not there — the caller then fetches it over HTTP like any other URL.
+
+    The hand brush fills on top of its own earlier results, so its source is
+    usually a file this service wrote a few seconds ago. Fetching that through
+    the public hostname would mean a container calling its own front door and
+    depending on the proxy and DNS for a file sitting on its own disk."""
+    c = _cfg()
+    if _backend(c) != "local" or not c["public_url"] or not c["local_dir"]:
+        return None
+    prefix = c["public_url"] + "/"
+    if not url.startswith(prefix):
+        return None
+    root = os.path.realpath(c["local_dir"])
+    path = os.path.realpath(os.path.join(root, url[len(prefix):].split("?", 1)[0]))
+    # realpath on both, then compare: a key with ".." in it must not walk out.
+    if os.path.commonpath([root, path]) != root or not os.path.isfile(path):
+        return None
+    with open(path, "rb") as f:
+        return f.read()
+
+
 def upload(key: str, data: bytes, content_type: str) -> str:
-    """Store bytes at key, return the public URL."""
+    """Store bytes at key, return the public URL.
+
+    `key` is used as given. make_key() puts the automatic cleaner's output under
+    STORAGE_PREFIX; a caller that wants its files told apart from those (the
+    hand brush, under "manual/") passes its own."""
     c = _cfg()
     if _backend(c) == "local":
         dest = os.path.join(c["local_dir"], key)

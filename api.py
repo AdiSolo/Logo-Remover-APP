@@ -14,6 +14,13 @@ POST /rebrand                     -> clean/rebrand an image
         output=bytes|url          (default: bytes; 'url' hosts the result in
                                    object storage and returns {"url": ...} JSON.
                                    Idempotent per (url,method,format,logo).)
+POST /inpaint                     -> fill a hand-painted area of an image
+        form:  url=https://.../car.jpg     the photo
+               mask=@mask.png              white where it was painted, black
+                                           elsewhere; any size with the photo's
+                                           proportions
+        -> {"url": ...} — a NEW hosted image under manual/. The source is
+           never modified. Requires hosting (STORAGE_*) configured.
 POST /video                       -> start a reel render job (async)
         JSON: {"photos": [url, ...], "voice_mp3_base64": "<optional>",
                "fields": {brand, model, trim, year,
@@ -105,7 +112,7 @@ def health():
     # algo_version is here so a deploy can be confirmed without a key: the app
     # will not start a bulk clean against a service still running the old masks.
     return {"status": "ok", "methods": ["opencv", "lama"], "default": "lama", "hosting": storage.is_configured(),
-            "algo_version": ALGO_VERSION}
+            "algo_version": ALGO_VERSION, "inpaint": True}
 
 
 @app.post("/rebrand")
@@ -227,6 +234,66 @@ async def detect_endpoint(file: UploadFile = File(None), url: str = Form(None)):
         "wordmark": wordmark,
         "plate_box": core.detect_plate_box(img, red),
     })
+
+
+# ---------------------------------------------------------------------------
+# Hand-painted fill. The automatic pass declines about one wordmark in five and
+# now and then leaves a fragment; a person finishes those in the app by painting
+# over what should go. This endpoint does exactly what the mask says and
+# nothing else — no detection, no opinion about whether it was a logo.
+#
+# Hosted under its own prefix, not STORAGE_PREFIX: the app tells a hand-fixed
+# photo from an automatic copy by this path alone, and that is what stops a
+# later bulk run from re-cleaning the original and putting the logo back over
+# someone's work. Do not move these into clean/.
+# ---------------------------------------------------------------------------
+
+MANUAL_PREFIX = "manual"
+# Past this the request is not "remove a logo" any more, and LaMa asked to
+# invent a third of a photo returns grey soup that someone might then save.
+MANUAL_MAX_COVER = 0.30
+# The mask is scaled to the photo, so it only has to have the same shape. A
+# mask of a different shape was painted on a different picture.
+MANUAL_ASPECT_TOLERANCE = 0.02
+
+
+@app.post("/inpaint")
+async def inpaint_endpoint(
+    mask: UploadFile = File(...),
+    url: str = Form(...),
+    _auth: None = Depends(require_key),
+):
+    if not storage.is_configured():
+        raise HTTPException(status_code=503, detail="hosting not configured (set STORAGE_* env)")
+    mask_bytes = await mask.read()
+    m = cv2.imdecode(np.frombuffer(mask_bytes, np.uint8), cv2.IMREAD_GRAYSCALE)
+    if m is None:
+        raise HTTPException(status_code=400, detail="could not decode mask")
+    img = _decode(storage.read_public(url) or _fetch(url))
+    H, W = img.shape[:2]
+    if m.shape[:2] != (H, W):
+        if abs(m.shape[1] / m.shape[0] - W / H) > MANUAL_ASPECT_TOLERANCE * (W / H):
+            raise HTTPException(status_code=400, detail="mask does not match the image")
+        m = cv2.resize(m, (W, H), interpolation=cv2.INTER_LINEAR)
+    m = (m > 127).astype(np.uint8) * 255
+    cover = float((m > 0).mean())
+    if cover == 0:
+        raise HTTPException(status_code=400, detail="empty mask")
+    if cover > MANUAL_MAX_COVER:
+        raise HTTPException(status_code=400, detail="mask covers too much of the image")
+
+    result = core.fill_painted(img, m)
+
+    # Quality 92, the same as /rebrand: most photos that reach this are already
+    # one of its copies, and re-encoding a JPEG at the quality it was written
+    # with leaves the untouched blocks very nearly as they were.
+    ok, buf = cv2.imencode(".jpg", result, [cv2.IMWRITE_JPEG_QUALITY, 92])
+    if not ok:
+        raise HTTPException(status_code=500, detail="failed to encode result")
+    seed = f"{url}|{hashlib.sha1(mask_bytes).hexdigest()}|manual"
+    key = f"{MANUAL_PREFIX}/{hashlib.sha1(seed.encode('utf-8')).hexdigest()}.jpg"
+    public = storage.upload(key, buf.tobytes(), "image/jpeg")
+    return JSONResponse({"url": public, "size": {"w": W, "h": H}, "painted": round(cover, 4)})
 
 
 # ---------------------------------------------------------------------------

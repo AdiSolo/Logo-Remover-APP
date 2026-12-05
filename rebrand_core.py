@@ -2292,6 +2292,52 @@ def despeckle(out, mask):
 
 
 # --------------------------------------------------------------------------
+# Hand-painted fill
+# --------------------------------------------------------------------------
+# The one path where a person, not a rule, says what goes. Everything above
+# decides for itself whether a patch of red is the wordmark, and declines when
+# it is not sure — about one sign in five, mostly ones standing half behind the
+# truck. Those photos are finished by hand: an admin paints over the sign and
+# the painted area is filled from what surrounds it. No detection runs here and
+# nothing is refused for not looking like a logo; the mask is the instruction.
+#
+# PAINT_GROW_PX: people paint to the edge of the letters, and the letters end in
+# a soft red fringe a pixel or two wider than they look. Left outside the mask,
+# LaMa reads that fringe as context and paints a faint ghost of the sign back.
+PAINT_GROW_PX = 3
+# How much of the photo round the painted area LaMa is shown. The automatic
+# pass uses 48px, which is right for a number plate (a small hole in a bumper)
+# and wrong here: a sign painted out in one stroke is 300-500px wide, and with
+# a 48px border the model sees a thin frame of wall and no car, so it carries
+# the wall straight across a roof the stroke happened to touch.
+PAINT_CONTEXT_PX = 196
+
+
+def fill_painted(img, mask):
+    """Fill the painted part of `img` (mask > 0) from its surroundings.
+
+    Returns a new image. Only painted pixels (grown by PAINT_GROW_PX) can
+    differ from the input — the result is composited back through the mask, so
+    whatever the model does to the rest of its crop never reaches the photo.
+
+    No despeckle(): that pass flattens anything inside the mask that differs
+    from a median blur, which is safe on the flat wall the automatic removal
+    works on and wrong here, where a stroke may cross a roofline or a mirror
+    the model has just redrawn."""
+    from iopaint.schema import InpaintRequest, HDStrategy
+    m = cv2.dilate((mask > 127).astype(np.uint8) * 255, _ell(PAINT_GROW_PX))
+    rgb = cv2.cvtColor(img, cv2.COLOR_BGR2RGB)
+    req = InpaintRequest(hd_strategy=HDStrategy.CROP, hd_strategy_crop_margin=PAINT_CONTEXT_PX,
+                         hd_strategy_crop_trigger_size=800, hd_strategy_resize_limit=2048)
+    filled = _get_lama()(rgb, m, req).astype(np.uint8)
+    if not (filled.ndim == 3 and filled.shape[2] == 3):
+        filled = cv2.cvtColor(filled, cv2.COLOR_RGB2BGR)
+    out = img.copy()
+    out[m > 0] = filled[m > 0]
+    return out
+
+
+# --------------------------------------------------------------------------
 # Full pipeline
 # --------------------------------------------------------------------------
 def rebrand(img, logo, method="lama", paste_logo=True):
