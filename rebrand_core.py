@@ -410,6 +410,18 @@ PLATE_WORD_SURE = 0.62          # the lettering is plainly "Encar". A weak readi
                                 #    photos: 0.69 and up); an amber indicator lamp of the same shape read
                                 #    0.46 and was taken. Wide things that are not plates: 0.43-0.54.
 PLATE_WIDE_ASPECT = 3.0
+                                #  - a place no plate hangs. On a red pickup shot from slightly above, the
+                                #    door mirror dropped just inside the search area, its cap a red box of
+                                #    plate shape (2.5:1) with a highlight across the middle that read 0.47,
+                                #    and it was painted out. Of 1,854 plates removed on the live pickup list
+                                #    the highest began 0.52 down the photo (weak readings: 0.575); the
+                                #    mirror began at 0.464.
+                                #  - red all round it. The placeholder hangs on a bumper, which is black or
+                                #    chrome even on a red truck: the ring half a plate-height wide round a
+                                #    weak-reading plate was at most 0.09 the plate's own red (49 of them).
+                                #    Round the mirror cap, sitting in a red door, it was 0.21.
+PLATE_WEAK_MIN_TOP = 0.52
+PLATE_WEAK_MAX_RED_ROUND = 0.15
 
 _PLATE_WORD = None
 
@@ -492,6 +504,19 @@ def _plate_has_twin(st, n, i):
     return False
 
 
+def _plate_red_round(hsv, red, x, y, w, h):
+    """Share of the ring half a plate-height wide round the box that is the
+    plate's own kind of red (the mask's red, within PLATE_MAX_HUE_OFF of pure:
+    an orange studio wall is not it)."""
+    H, W = red.shape[:2]
+    pad = max(2, int(round(h * 0.5)))
+    y0, y1, x0, x1 = max(0, y - pad), min(H, y + h + pad), max(0, x - pad), min(W, x + w + pad)
+    hue = hsv[y0:y1, x0:x1, 0].astype(np.int32)
+    same = (red[y0:y1, x0:x1] > 0) & (np.minimum(hue, 180 - hue) <= PLATE_MAX_HUE_OFF)
+    inner = same[y - y0:y - y0 + h, x - x0:x - x0 + w]
+    return float(int(same.sum()) - int(inner.sum())) / max(1, same.size - inner.size)
+
+
 def detect_plate_box(img, red):
     """The red Encar placeholder plate in the lower half, or None. Blobs are
     tried largest first, so a tail-light bigger than the plate does not hide it.
@@ -533,7 +558,9 @@ def detect_plate_box(img, red):
         word = _plate_word_score(hsv[y:y + h, x:x + w], comp)
         if word < PLATE_WORD_MIN:
             continue
-        if word < PLATE_WORD_SURE and (w / max(h, 1) > PLATE_WIDE_ASPECT or _plate_has_twin(st, n, i)):
+        if word < PLATE_WORD_SURE and (w / max(h, 1) > PLATE_WIDE_ASPECT or _plate_has_twin(st, n, i)
+                                       or y < PLATE_WEAK_MIN_TOP * H
+                                       or _plate_red_round(hsv, red, x, y, w, h) > PLATE_WEAK_MAX_RED_ROUND):
             continue
         return (x, y, w, h)
     return None

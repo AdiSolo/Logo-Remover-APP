@@ -69,7 +69,11 @@ LOGO = core.load_logo()
 # not be served from cache.
 # v20: the placeholder plate has to say "Encar" (see PLATE_WORD_MIN). v19 took a
 # mini-truck's tail-light for one on 3 of the first 68 live photos.
-ALGO_VERSION = os.environ.get("REBRAND_ALGO_VERSION", "20")
+# v21: a weak reading of that word is refused high in the photo or with red all
+# round it (see PLATE_WEAK_MIN_TOP). v20 painted out the door mirror of a red
+# pickup — 1 of 1,855 plates it took on the live list, and the copy must not come
+# back from cache when that truck is cleaned again.
+ALGO_VERSION = os.environ.get("REBRAND_ALGO_VERSION", "21")
 
 # Optional API-key auth: set REBRAND_API_KEY in the environment to require it.
 API_KEY = os.environ.get("REBRAND_API_KEY")
