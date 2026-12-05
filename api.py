@@ -60,7 +60,9 @@ LOGO = core.load_logo()
 # v19: a blank window of the map no longer scores as a perfect match (see
 # WM_REG_MIN_WINDOW_VAR) — v18 was live for an hour and its hosted results must
 # not be served from cache.
-ALGO_VERSION = os.environ.get("REBRAND_ALGO_VERSION", "19")
+# v20: the placeholder plate has to say "Encar" (see PLATE_WORD_MIN). v19 took a
+# mini-truck's tail-light for one on 3 of the first 68 live photos.
+ALGO_VERSION = os.environ.get("REBRAND_ALGO_VERSION", "20")
 
 # Optional API-key auth: set REBRAND_API_KEY in the environment to require it.
 API_KEY = os.environ.get("REBRAND_API_KEY")

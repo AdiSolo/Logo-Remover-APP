@@ -377,6 +377,120 @@ PLATE_WHITE = (0.012, 0.20)     # ...with white lettering on it (real: 0.017-0.1
 PLATE_WHITE_CX = (0.35, 0.70)   # ...centred (real: 0.43-0.63 across, 0.17-0.54 down)
 PLATE_WHITE_CY = (0.10, 0.62)
 
+# That rule was measured on one studio's photos of one maker's trucks, and the
+# first 68 live photos went outside it: a Baic mini-truck's tail-light is a red
+# rectangle with a white reversing lamp in the middle, and three of them were
+# erased. A by-model sample of the whole pickup list (576 photos, 23 models)
+# then found 13 false hits in 182 — more lamps, the red "GMC" grille badge, a
+# Chevrolet bowtie on a red bonnet, rust and a kerb in outdoor shots. "Red with
+# something white in the middle" describes all of them. What only the
+# placeholder has is the word. So, on top of the above:
+PLATE_MAX_ASPECT = 4.3          # real: 1.31-4.00 (two formats, long and US-size); the kerb was 5.2
+PLATE_MAX_HUE_OFF = 10          # median hue of the field, in OpenCV degrees from pure red. Real: 0-6;
+                                # _red_mask reaches to 20, which is orange — rust, kerbs and amber lenses sat at 14-17
+PLATE_WORD_MIN = 0.45           # the lettering matches the word "Encar" (assets/plate_word.png). Real plates
+                                # score 0.45-0.96 (722 of them, 97% above 0.62). Of the things that pass every
+                                # other rule here and are not plates, the best reads 0.36
+PLATE_WORD_NORM_H = 64          # the box is scaled to this height before the word is looked for
+PLATE_WORD_SIZES = (0.24, 0.27, 0.30, 0.34, 0.38, 0.42, 0.47, 0.52, 0.58, 0.64, 0.70, 0.76)
+                                # the word's height as a share of the plate's: small on the long plate,
+                                # larger where the red mask caught only part of the field
+PLATE_WORD_CX = (0.40, 0.62)    # ...and it is in the middle (real: 0.48-0.56 across, 0.46-0.67 down)
+PLATE_WORD_CY = (0.38, 0.74)
+PLATE_TWIN_AREA = 0.125         # a second red blob of like size at the same height: plates do not come in
+PLATE_TWIN_DY = 0.6             # pairs, lamps do
+PLATE_TWIN_SIZE = (0.4, 2.5)
+PLATE_WORD_SURE = 0.62          # the lettering is plainly "Encar". A weak reading (PLATE_WORD_MIN up to
+                                # here) is what a plate seen at an angle gives: a squat box, standing alone.
+                                # So a weak reading is refused where it has another explanation:
+                                #  - a twin. Yet a plain reading overrides the twin rule: a red tow hook, a
+                                #    bumper insert or a red car behind is a twin too, and the rule alone
+                                #    turned away 6 real plates (0.68-0.91). Best twinned non-plate: 0.55.
+                                #  - a wide box. A plate seen square-on reads clearly (163 of them on unseen
+                                #    photos: 0.69 and up); an amber indicator lamp of the same shape read
+                                #    0.46 and was taken. Wide things that are not plates: 0.43-0.54.
+PLATE_WIDE_ASPECT = 3.0
+
+_PLATE_WORD = None
+
+
+def _plate_word():
+    """The word on the placeholder as a 0..1 template, or False if the asset is
+    missing — in which case no plate is ever accepted (see detect_plate_box)."""
+    global _PLATE_WORD
+    if _PLATE_WORD is None:
+        t = cv2.imread(os.path.join(ASSET_DIR, "plate_word.png"), cv2.IMREAD_GRAYSCALE)
+        _PLATE_WORD = t.astype(np.float32) / 255.0 if t is not None else False
+    return _PLATE_WORD
+
+
+def _plate_word_score(hsv, comp):
+    """How well the lettering on a red field matches the word "Encar": the best
+    normalised correlation of the template with the field's lettering, over the
+    sizes the word comes in and only where the word sits. `hsv` is the box,
+    `comp` the red blob inside it.
+
+    Lettering is read two ways and the better one counts: as plain white, and as
+    "paler than this plate's own red" — a plate in shadow is maroon with lilac
+    letters, which is nowhere near white and scored 0.35 on the first reading
+    alone. Only what lies inside the field's own outline counts, so a white
+    bumper in the corners of a slanted plate's box is not lettering."""
+    T = _plate_word()
+    if T is False or not comp.any():
+        return -1.0
+    h, w = comp.shape
+    hull = np.zeros((h, w), np.uint8)
+    cv2.fillConvexPoly(hull, cv2.convexHull(cv2.findNonZero(comp.astype(np.uint8))), 1)
+    sat = hsv[:, :, 1].astype(np.float32)
+    val = hsv[:, :, 2].astype(np.float32)
+    sm, vm = float(np.median(sat[comp])), float(np.median(val[comp]))
+    readings = (
+        np.clip((val - 150) / 60, 0, 1) * np.clip((90 - sat) / 60, 0, 1) * hull,
+        np.clip((sm - sat) / (0.55 * sm + 1e-6), 0, 1) * np.clip((val - 0.80 * vm) / (0.20 * vm + 1e-6), 0, 1) * hull,
+    )
+    f = PLATE_WORD_NORM_H / h
+    best = -1.0
+    for m in readings:
+        m = cv2.resize(m.astype(np.float32), (max(8, int(round(w * f))), PLATE_WORD_NORM_H),
+                       interpolation=cv2.INTER_AREA if f < 1 else cv2.INTER_LINEAR)
+        mh, mw = m.shape
+        for frac in PLATE_WORD_SIZES:
+            th = int(round(frac * PLATE_WORD_NORM_H))
+            tw = int(round(T.shape[1] * th / T.shape[0]))
+            if tw >= mw or th >= mh or tw < 8:
+                continue
+            res = cv2.matchTemplate(m, cv2.resize(T, (tw, th), interpolation=cv2.INTER_AREA), cv2.TM_CCOEFF_NORMED)
+            # The same guard as _wm_best_match, for the same reason: over a
+            # window with nothing in it the score is 0/0, and which way that
+            # falls depends on the CPU.
+            res[~np.isfinite(res) | (_wm_window_var(m, tw, th) < WM_REG_MIN_WINDOW_VAR)] = -1.0
+            cx = (np.arange(res.shape[1]) + tw / 2) / mw
+            cy = (np.arange(res.shape[0]) + th / 2) / mh
+            res[:, (cx < PLATE_WORD_CX[0]) | (cx > PLATE_WORD_CX[1])] = -1.0
+            res[(cy < PLATE_WORD_CY[0]) | (cy > PLATE_WORD_CY[1]), :] = -1.0
+            best = max(best, float(res.max()))
+    return best
+
+
+def _plate_has_twin(st, n, i):
+    """True when another red blob of similar size sits at the same height as
+    blob i — the other lamp of a pair, the next letter of a badge."""
+    x, y, w, h = (int(st[i, cv2.CC_STAT_LEFT]), int(st[i, cv2.CC_STAT_TOP]),
+                  int(st[i, cv2.CC_STAT_WIDTH]), int(st[i, cv2.CC_STAT_HEIGHT]))
+    for j in range(1, n):
+        if j == i:
+            continue
+        xx, yy, ww, hh, aa = (int(v) for v in st[j])
+        if abs(xx - x) < w * 0.5 and abs(yy - y) < h * 0.5:
+            continue                                  # a splinter of the same blob
+        if aa < PLATE_TWIN_AREA * w * h:
+            continue
+        if (abs((yy + hh / 2) - (y + h / 2)) < PLATE_TWIN_DY * h
+                and PLATE_TWIN_SIZE[0] <= ww / w <= PLATE_TWIN_SIZE[1]
+                and PLATE_TWIN_SIZE[0] <= hh / h <= PLATE_TWIN_SIZE[1]):
+            return True
+    return False
+
 
 def detect_plate_box(img, red):
     """The red Encar placeholder plate in the lower half, or None. Blobs are
@@ -387,7 +501,7 @@ def detect_plate_box(img, red):
     top = int(H * 0.45)
     low = red.copy()
     low[:top, :] = 0
-    n, _, st, _ = cv2.connectedComponentsWithStats(low)
+    n, lab, st, _ = cv2.connectedComponentsWithStats(low)
     hsv = None
     for i in sorted(range(1, n), key=lambda j: -int(st[j, cv2.CC_STAT_AREA]))[:6]:
         if st[i, cv2.CC_STAT_AREA] < 500:
@@ -396,7 +510,7 @@ def detect_plate_box(img, red):
                       int(st[i, cv2.CC_STAT_WIDTH]), int(st[i, cv2.CC_STAT_HEIGHT]))
         # A plate is small and wide. Reject car-panel-sized/shaped blobs so we never
         # inpaint into the vehicle (e.g. a red-bodied car fills the lower half).
-        if not (PLATE_MIN_W_FRAC * W <= w <= 0.28 * W and 0.02 * H <= h <= 0.12 * H and 1.3 <= w / max(h, 1) <= 6.0):
+        if not (PLATE_MIN_W_FRAC * W <= w <= 0.28 * W and 0.02 * H <= h <= 0.12 * H and 1.3 <= w / max(h, 1) <= PLATE_MAX_ASPECT):
             continue
         if y - top < PLATE_TOP_CLEAR_PX:
             continue
@@ -410,6 +524,16 @@ def detect_plate_box(img, red):
         ys, xs = np.where(white)
         if not (PLATE_WHITE_CX[0] <= float(xs.mean()) / w <= PLATE_WHITE_CX[1]
                 and PLATE_WHITE_CY[0] <= float(ys.mean()) / h <= PLATE_WHITE_CY[1]):
+            continue
+        # Red, not orange; alone, not one of a pair; and it says "Encar".
+        comp = lab[y:y + h, x:x + w] == i
+        hue = hsv[y:y + h, x:x + w, 0][comp].astype(np.int32)
+        if float(np.median(np.minimum(hue, 180 - hue))) > PLATE_MAX_HUE_OFF:
+            continue
+        word = _plate_word_score(hsv[y:y + h, x:x + w], comp)
+        if word < PLATE_WORD_MIN:
+            continue
+        if word < PLATE_WORD_SURE and (w / max(h, 1) > PLATE_WIDE_ASPECT or _plate_has_twin(st, n, i)):
             continue
         return (x, y, w, h)
     return None
