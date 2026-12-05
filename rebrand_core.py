@@ -10,6 +10,7 @@ Inpainting uses LaMa (via iopaint) for structure-aware fills, with an OpenCV
 fallback that needs no model.
 """
 import os
+import zlib
 import cv2
 import numpy as np
 
@@ -143,6 +144,33 @@ WM_ML_CONF = float(os.environ.get("REBRAND_WM_ML_CONF", "0.40"))
 
 # Max half-stroke-width (px) a masked component may have before it's treated as a
 # solid car-body intrusion (not watermark text) and dropped. See build_mask.
+#
+# DO NOT scale this with image width. It looks like a units bug — the gate is an
+# absolute pixel count applied to images of any size, and the catalogue sends
+# 1160px-wide renders of a 640px original, so the bold "Encar" glyphs exceed
+# 12px half-width, get dropped as "car body", coverage collapses and
+# _wm_removal_is_partial declines. Measured 2026-12-05, same photos both sizes:
+#
+#   pair   native 640px             catalogue's 1160px
+#   13     coverage 1.000 remove    coverage 0.469 DECLINE
+#   15     coverage 0.996 remove    coverage 0.560 DECLINE
+#   26     coverage 0.999 remove    coverage 0.185 DECLINE
+#   28     coverage 0.990 remove    coverage 0.586 DECLINE
+#
+# Scaling the gate to 22px at 1160px "fixes" all four — and is WRONG. Running
+# pair 13 end-to-end through the live service at 640px, where the gate already
+# passes, removes the watermark AND erases the truck: roof, cabin, pillars and
+# rear section inpainted away into the studio wall. The watermark there overlaps
+# the car, the thresholded glyph is one connected component WITH the roof, and
+# no thickness number separates them.
+#
+# So the decline is not a malfunction, it is the guard working. Re-measured by
+# EYE on the same 32 pairs (2026-12-05), 12 carried a real watermark: 7 removed
+# cleanly, 1 removed leaving a red smear, 4 declined. Detection recall was 12/12
+# at conf 0.566-0.929 against the 0.40 gate, so the detector is NOT the problem
+# and a v3 retrain would fix nothing here. The fix is appearance-based glyph/car
+# separation — see the note in _wm_removal_is_partial — not a different constant
+# here, and not a new model.
 WM_MAX_STROKE_HALF = float(os.environ.get("REBRAND_WM_MAX_STROKE_HALF", "12"))
 
 
@@ -437,6 +465,1535 @@ def _wm_removal_is_partial(reg_gray, keepm):
     return (kept / total) < WM_MIN_TEXT_COVERAGE
 
 
+# --------------------------------------------------------------------------
+# Registered wordmark template
+# --------------------------------------------------------------------------
+# The "Trust Encar" wordmark is one fixed design. Only its tint changes (red and
+# orange on a light wall, white on a dark one) and its size, with the render. So
+# the mask does not have to be guessed from pixels: slide the design over the
+# photo, find where it sits, and inpaint exactly that shape.
+#
+# Everything this replaces asked a weaker question — "which pixels in the box
+# differ from the wall" — which is true of the glyphs AND of every car edge
+# sharing the box. On a pickup the roof line routinely runs through "Encar", the
+# two become one connected component, and a per-component rule can only take
+# both or neither. Measured by eye on 32 before/after pairs (2026-12-05), 12 of
+# them carrying a wordmark:
+#
+#   - 4 were declined outright (glyph fused to the roof, coverage guard tripped)
+#   - most of the 8 "removed" had visibly DAMAGED cars: a rear pillar smeared to
+#     a black blob, a whole cab turned to grey haze, roofs and glass blurred —
+#     thin car features inside the box had been masked along with the text
+#
+# A registered template has neither failure — once one more fact is respected:
+#
+# THE WORDMARK IS A SIGN ON THE STUDIO WALL, BEHIND THE CAR. It is not stamped
+# over the photo. A pickup's roof cuts off the feet of "Encar"; a white pillar can
+# hide "En" outright. So the design tells us where the wordmark COULD be, and the
+# photo decides how much of it is showing. Masking the whole placed design — the
+# first version of this — inpaints the hidden letter parts too, which are plain
+# car with nothing on them, and LaMa rebuilds an undamaged roofline as a row of
+# dark blotches. The mask is therefore the design intersected with where its tint
+# is actually present (_wm_registered_mask).
+#
+# Being a physical object it is also seen from slightly different angles, and
+# "Trust" drifts a few pixels against "Encar" from studio to studio. The two are
+# placed together and then nudged separately (_wm_refine_parts).
+#
+# It also VERIFIES the detection. The detector's known weakness is firing on a
+# dealer's own signage (bold text, top right) and smudging a clean photo. A
+# dealer logo is not this shape. On that sample:
+#
+#     real wordmarks   0.669 - 0.838   (n=12, red and white variants)
+#     anything else    0.298 - 0.530   (n=20, incl. dealer wall signs)
+#
+# so a photo is only touched when the match clears WM_REG_MIN_SCORE. Below it the
+# wordmark region is left alone — the same fail-safe stance as before, but now
+# decided by "is this actually the wordmark" rather than by a coverage ratio.
+_WM_GLYPH = None
+
+# Minimum normalised correlation between the design and the photo. See above.
+WM_REG_MIN_SCORE = float(os.environ.get("REBRAND_WM_REG_MIN_SCORE", "0.60"))
+
+# ...and the second way in, for a sign the car is standing in front of.
+#
+# The plain score counts every hidden letter as a miss, so a tall pickup that
+# covers half of "Encar" scores like something that is not the wordmark at all.
+# On 280 real pickup photos (2026-12-05) the 0.60 rule alone turned away 30 of
+# 164 detected signs, and looking at them, nearly every one was a genuine sign,
+# correctly placed, with a roof across it.
+#
+# The occlusion-aware score (_wm_occlusion_score) asks the fairer question: over
+# the pixels that are wall or tint — i.e. NOT car — does the photo match the
+# design? Same sample, labelled by eye:
+#
+#                                        signs the     signs it      not a sign
+#                                        detector saw  did not see   (incl. dealer walls)
+#     score >= 0.60                        134 / 164      7 / 40        0 / 72
+#     ... or mscore >= 0.60, visible       154 / 164     17 / 40        0 / 72
+#         >= 0.25, score >= 0.40
+#
+# Highest scores among the 72 non-signs: 0.55 plain, 0.52 occlusion-aware.
+WM_REG_MIN_MSCORE = float(os.environ.get("REBRAND_WM_REG_MIN_MSCORE", "0.60"))
+WM_REG_MIN_VISIBLE = float(os.environ.get("REBRAND_WM_REG_MIN_VISIBLE", "0.25"))
+WM_REG_SCORE_FLOOR = float(os.environ.get("REBRAND_WM_REG_SCORE_FLOOR", "0.40"))
+
+# Where the sign hangs, as fractions of the frame (x0, y0, x1, y1), for photos the
+# detector says nothing about. It misses about one sign in five on pickups —
+# mostly the ones a cab hides half of — and the registration needs no detector to
+# recognise the design, only somewhere to look. Set REBRAND_WM_REG_SCAN=0 to go
+# back to acting on detections only.
+WM_REG_SCAN = ((0.56, 0.00, 0.88, 0.40), (0.60, 0.15, 0.85, 0.45))
+WM_REG_SCAN_ON = os.environ.get("REBRAND_WM_REG_SCAN", "1") != "0"
+
+# Wordmark width as a fraction of image width. Observed 0.182 and 0.205-0.209
+# across three studios; the range is deliberately wider than that.
+WM_REG_MIN_FRAC = float(os.environ.get("REBRAND_WM_REG_MIN_FRAC", "0.15"))
+WM_REG_MAX_FRAC = float(os.environ.get("REBRAND_WM_REG_MAX_FRAC", "0.30"))
+
+
+def _wm_glyph():
+    """Binary mask of the design (assets/wm_glyph_mask.png), or False if absent —
+    in which case build_mask falls back to the legacy stroke heuristic."""
+    global _WM_GLYPH
+    if _WM_GLYPH is None:
+        t = cv2.imread(os.path.join(ASSET_DIR, "wm_glyph_mask.png"), cv2.IMREAD_GRAYSCALE)
+        _WM_GLYPH = (t > 127).astype(np.uint8) * 255 if t is not None else False
+    return _WM_GLYPH
+
+
+_WM_GLYPH_PARTS = None
+
+
+def _wm_glyph_parts():
+    """The design split into its two independently-drifting pieces — the "Trust"
+    script with its underline, and the bold "Encar" — each a full-size mask."""
+    global _WM_GLYPH_PARTS
+    if _WM_GLYPH_PARTS is None:
+        g = _wm_glyph()
+        nn, lab, stt, cen = cv2.connectedComponentsWithStats(g)
+        trust = np.zeros_like(g)
+        encar = np.zeros_like(g)
+        for i in range(1, nn):
+            # "Trust" is everything whose centre sits in the top third.
+            (trust if cen[i][1] < 0.36 * g.shape[0] else encar)[lab == i] = 255
+        _WM_GLYPH_PARTS = [m for m in (trust, encar) if m.any()]
+    return _WM_GLYPH_PARTS
+
+
+def _wm_likelihood_maps(reg_bgr, img_w=1160):
+    """Per-pixel "could be wordmark" maps, one per tint the design is rendered in.
+
+    chroma: how much WARMER than the wall a pixel is — redder and yellower, on
+            the a/b axes only. Direction matters. This used to be plain distance
+            from the region's typical colour, which is true of the red sign and
+            just as true of a black cab against a cream wall or a blue one
+            against a grey wall; whole roofs then counted as "tinted", sat inside
+            the design's footprint, and were handed to the inpainter as sign.
+            Only red, orange and their kin are warm: paint in those colours is
+            the exception, handled where the pieces are told apart.
+    bright: lighter than its surroundings AND thin — a white top-hat, sized to
+            pass a stroke and nothing wider — for the white-on-dark variant. It
+            used to be "lighter than the local median", and next to a white
+            pickup the local median IS the pickup: the letters standing on its
+            roof read as background and were left behind, while the roof itself
+            read as tint. A top-hat keeps the letter that rises out of the roof
+            and drops the roof.
+
+    Both are saturated to 0..1. Unsaturated, the strong red of "Encar" outweighs
+    the weaker orange of "Trust" and the match stops caring whether "Trust" is
+    there at all; that alone moved the worst real score from 0.609 to 0.669."""
+    lab = cv2.cvtColor(reg_bgr, cv2.COLOR_BGR2LAB).astype(np.float32)
+    L, a, b = lab[:, :, 0], lab[:, :, 1], lab[:, :, 2]
+    # The wall's colour: the commonest one in the lighter half of the region. A
+    # median would do on an empty wall and is dragged off by a car that fills
+    # half the frame; the peak of the histogram is not.
+    sel = L >= np.percentile(L, 50)
+    hist = cv2.calcHist([a[sel].reshape(-1, 1), b[sel].reshape(-1, 1)], [0, 1], None, [96, 96], [80, 176, 80, 176])
+    hist = cv2.GaussianBlur(hist, (0, 0), 1.5)
+    ia, ib = np.unravel_index(int(np.argmax(hist)), hist.shape)
+    wall_a, wall_b = 80.5 + ia, 80.5 + ib
+    warm = 0.8 * (a - wall_a) + 0.6 * (b - wall_b)
+    # Wider than the fattest stroke at the largest scale searched (~1.6% of the
+    # image width), narrower than anything that is a car.
+    k = max(15, int(round(0.03 * img_w))) | 1
+    # JPEG rings every bright letter with a line of pixels darker than the wall
+    # (L 6-14 against a wall of 26). Left in, that line IS the local minimum, so
+    # the whole wall around the sign reads 20 levels "brighter than background"
+    # and the letters, the gaps between them and the car below fuse into one
+    # tinted mass. Close those hairlines first; then take the top-hat.
+    base = cv2.morphologyEx(L, cv2.MORPH_CLOSE, cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (5, 5)))
+    base = cv2.morphologyEx(base, cv2.MORPH_OPEN, cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (k, k)))
+    bright = np.clip(L - base, 0, None)
+    return {"chroma": np.clip(warm / 22.0, 0, 1), "bright": np.clip(bright / 35.0, 0, 1)}, L
+
+
+def _wm_best_match(lik, glyph, scales, box, rx0, ry0):
+    """Best (score, x, y, w, h) of the design over `lik` at the given scales, in
+    full-image coordinates. A candidate must overlap the detector's box: the
+    detector is what says a wordmark is here at all, and without this the match
+    is free to wander onto whatever else in the region correlates."""
+    x0, y0, x1, y1 = box
+    gh, gw = glyph.shape[:2]
+    best = None
+    for s in scales:
+        tw, th = int(round(gw * s)), int(round(gh * s))
+        if tw < 40 or tw >= lik.shape[1] or th >= lik.shape[0]:
+            continue
+        t = cv2.resize(glyph, (tw, th), interpolation=cv2.INTER_AREA).astype(np.float32) / 255.0
+        _, score, _, loc = cv2.minMaxLoc(cv2.matchTemplate(lik, t, cv2.TM_CCOEFF_NORMED))
+        px, py = rx0 + loc[0], ry0 + loc[1]
+        ix = max(0, min(px + tw, x1) - max(px, x0))
+        iy = max(0, min(py + th, y1) - max(py, y0))
+        if ix * iy < 0.25 * min(tw * th, (x1 - x0) * (y1 - y0)):
+            continue
+        if best is None or score > best[0]:
+            best = (float(score), px, py, tw, th)
+    return best
+
+
+def _wm_register_in(img, box, glyph):
+    """Best placement of the design around one box, or None."""
+    H, W = img.shape[:2]
+    x0, y0, x1, y1 = box
+    gh, gw = glyph.shape[:2]
+    smin, smax = WM_REG_MIN_FRAC * W / gw, WM_REG_MAX_FRAC * W / gw
+    mw, mh = int(gw * smax), int(gh * smax)
+    rx0, ry0 = max(0, x0 - mw), max(0, y0 - mh)
+    rx1, ry1 = min(W, x1 + mw), min(H, y1 + mh)
+    out = None
+    maps, lightness = _wm_likelihood_maps(img[ry0:ry1, rx0:rx1], W)
+    for tint, lik in maps.items():
+        coarse = _wm_best_match(lik, glyph, np.geomspace(smin, smax, 16), box, rx0, ry0)
+        if coarse is None:
+            continue
+        fine = coarse
+        if coarse[0] >= 0.30:      # refining moves a score by a few hundredths, not from here to 0.40
+            # The coarse grid steps ~4.7%; a stroke is ~5% of the wordmark's width, so
+            # a one-step scale error is a whole stroke of misalignment at the far end.
+            s0 = coarse[3] / gw
+            fine = _wm_best_match(lik, glyph, s0 * np.linspace(0.94, 1.06, 13), box, rx0, ry0) or coarse
+        if out is None or fine[0] > out["score"]:
+            out = {"score": fine[0], "tint": tint, "x": fine[1], "y": fine[2], "w": fine[3], "h": fine[4],
+                   "lik": lik, "L": lightness, "origin": (rx0, ry0), "size": (rx1 - rx0, ry1 - ry0)}
+    return out
+
+
+def register_wordmark(img, box=None):
+    """Locate the design near the detector's box — or, with no box, where the
+    sign usually hangs (WM_REG_SCAN).
+
+    Returns the best placement — "score", "mscore", "visible", "tint",
+    "x"/"y"/"w"/"h" in image coordinates, plus what the removal needs — or None
+    if the design asset is missing or nothing could be placed. wordmark_accepted()
+    says whether it is good enough to act on.
+
+    The detector's box is a HINT, not the answer: it reliably marks that a
+    wordmark is present but not where its edges are. On 2 of 12 it covered only
+    "car" and left "Trust" and "En" outside, which is why masking inside the box
+    produced a half-erased wordmark even once the car was excluded."""
+    glyph = _wm_glyph()
+    if glyph is False:
+        return None
+    H, W = img.shape[:2]
+    if box:
+        boxes = [tuple(int(v) for v in box)]
+    elif WM_REG_SCAN_ON:
+        boxes = [(int(a * W), int(b * H), int(c * W), int(d * H)) for a, b, c, d in WM_REG_SCAN]
+    else:
+        return None
+    out = None
+    for bx in boxes:
+        r = _wm_register_in(img, bx, glyph)
+        if r is not None and (out is None or r["score"] > out["score"]):
+            out = r
+    if out is not None:
+        out["hinted"] = bool(box)
+        out["placed"], out["parts"] = _wm_refine_parts(out)
+        out["mscore"], out["visible"] = _wm_occlusion_score(out)
+    return out
+
+
+def wordmark_accepted(reg):
+    """Is this placement the wordmark? See the table above WM_REG_MIN_MSCORE."""
+    if reg is None:
+        return False
+    if reg["score"] >= WM_REG_MIN_SCORE:
+        return True
+    return (reg["mscore"] >= WM_REG_MIN_MSCORE and reg["visible"] >= WM_REG_MIN_VISIBLE
+            and reg["score"] >= WM_REG_SCORE_FLOOR)
+
+
+def _ell(r):
+    return cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (2 * r + 1, 2 * r + 1))
+
+
+def _dil(m, r):
+    """Boolean dilation by a disc of radius r."""
+    return cv2.dilate(m.astype(np.uint8), _ell(r)) > 0 if r > 0 else m.astype(bool)
+
+
+def _wm_occlusion_score(reg):
+    """(mscore, visible): how well the photo matches the design over the pixels
+    that are NOT car, and what share of the design those pixels cover.
+
+    "Not car" is: as light as the wall just around the strokes, or tinted. A
+    roof across the sign is neither, so it drops out of the comparison instead
+    of counting as five missing letters. A dealer's own lettering does not drop
+    out — it is tint in the wrong places, on wall — and still scores low."""
+    lik, placed, L = reg["lik"], reg["placed"], reg["L"]
+    g = placed > 0
+    ys, xs = np.where(g)
+    if len(xs) == 0:
+        return 0.0, 0.0
+    strong = (lik > 0.30) & _dil(g, 4)
+    soft = cv2.GaussianBlur(lik, (0, 0), 1.5)
+    ring = _dil(strong, 12) & ~strong & (soft < 0.08)
+    if int(ring.sum()) < 50:
+        return 0.0, 0.0
+    wall_l = float(np.median(L[ring]))
+    pad = 8
+    y0, y1 = max(0, ys.min() - pad), min(lik.shape[0], ys.max() + pad + 1)
+    x0, x1 = max(0, xs.min() - pad), min(lik.shape[1], xs.max() + pad + 1)
+    lk, gg, ll = lik[y0:y1, x0:x1], g[y0:y1, x0:x1], L[y0:y1, x0:x1]
+    seen = (np.abs(ll - wall_l) < 14.0) | (lk > 0.30)
+    visible = float((gg & seen).sum()) / max(1, int(gg.sum()))
+    a, t = lk[seen].astype(np.float64), gg[seen].astype(np.float64)
+    if len(a) < 200 or t.std() < 1e-6 or a.std() < 1e-6:
+        return 0.0, visible
+    return float(np.corrcoef(a, t)[0, 1]), visible
+
+
+def _wm_refine_parts(reg):
+    """Place each piece of the design, letting it slide a little from where the
+    whole-design match put it. Returns (all pieces in one mask, [one mask per
+    piece — "Trust" first]) in `lik` coordinates.
+
+    A piece only moves if moving it genuinely fits better; a piece that is mostly
+    hidden behind the car has little to correlate with and stays where the whole
+    design says it should be."""
+    lik = reg["lik"]
+    ox, oy = reg["origin"]
+    w, h = reg["w"], reg["h"]
+    bx, by = reg["x"] - ox, reg["y"] - oy          # design's corner inside `lik`
+    placed = np.zeros(lik.shape[:2], np.uint8)
+    pieces = []
+    slack = max(4, int(round(0.05 * w)))
+    for part in _wm_glyph_parts():
+        t = cv2.resize(part, (w, h), interpolation=cv2.INTER_LINEAR)
+        t = (t > 60).astype(np.uint8)
+        ys, xs = np.where(t > 0)
+        if len(xs) == 0:
+            pieces.append(np.zeros(lik.shape[:2], np.uint8))
+            continue
+        px0, px1, py0, py1 = xs.min(), xs.max() + 1, ys.min(), ys.max() + 1
+        piece = t[py0:py1, px0:px1]
+        nx, ny = bx + px0, by + py0                 # nominal position
+        sx0, sy0 = max(0, nx - slack), max(0, ny - slack)
+        sx1 = min(lik.shape[1], nx + piece.shape[1] + slack)
+        sy1 = min(lik.shape[0], ny + piece.shape[0] + slack)
+        dx = dy = 0
+        win = lik[sy0:sy1, sx0:sx1]
+        if win.shape[0] > piece.shape[0] and win.shape[1] > piece.shape[1]:
+            r = cv2.matchTemplate(win, piece.astype(np.float32), cv2.TM_CCOEFF_NORMED)
+            _, best, _, loc = cv2.minMaxLoc(r)
+            nom = r[min(r.shape[0] - 1, max(0, ny - sy0)), min(r.shape[1] - 1, max(0, nx - sx0))]
+            if best > nom + 0.02:
+                dx, dy = (sx0 + loc[0]) - nx, (sy0 + loc[1]) - ny
+        x, y = nx + dx, ny + dy
+        xa, ya = max(0, x), max(0, y)
+        xb, yb = min(lik.shape[1], x + piece.shape[1]), min(lik.shape[0], y + piece.shape[0])
+        one = np.zeros(lik.shape[:2], np.uint8)
+        if xb > xa and yb > ya:
+            one[ya:yb, xa:xb] = piece[ya - y:yb - y, xa - x:xb - x] * 255
+        placed |= one
+        pieces.append(one)
+    return placed, pieces
+
+
+# How far a tint pixel may sit from the placed design and still count as wordmark.
+# Covers residual misalignment; kept small so a bright roof rail or a chrome trim
+# next to a white glyph is not swept in with it.
+WM_REG_ENVELOPE_PX = int(os.environ.get("REBRAND_WM_REG_ENVELOPE", "4"))
+
+# Likelihood above which a pixel counts as showing the wordmark's tint.
+WM_REG_VISIBLE = float(os.environ.get("REBRAND_WM_REG_VISIBLE", "0.30"))
+
+# Visible specks smaller than this are noise, not sign. Left in, each is dilated
+# into a disc and LaMa repaints a spot of perfectly good roof.
+WM_REG_MIN_SPECK_PX = int(os.environ.get("REBRAND_WM_REG_MIN_SPECK", "12"))
+
+# Final growth beyond everything selected above.
+WM_REG_HALO_PX = int(os.environ.get("REBRAND_WM_REG_HALO", "5"))
+
+# Red variant only: JPEG stores colour at half resolution in 8x8 blocks, so a red
+# stroke leaves a faint tint on the wall for a block or two around itself. Left
+# outside the mask, LaMa reads that ring as context and paints the colour back —
+# measured as 2.8 Lab units of chroma inside the fill against 1.0 for clean wall,
+# visible as an orange cloud where "Trust" was. So the mask is grown by
+# hysteresis: from the strokes, outward over anything still faintly tinted, up to
+# BLEED px. Lightness is stored at full resolution and does not bleed this way,
+# and "faintly brighter than the wall" describes half the car, so the white
+# variant gets no such growth.
+WM_REG_BLEED_PX = int(os.environ.get("REBRAND_WM_REG_BLEED", "12"))
+WM_REG_BLEED_LIK = float(os.environ.get("REBRAND_WM_REG_BLEED_LIK", "0.12"))
+
+# ...and only across WALL. The roof beside a red letter is faintly tinted too —
+# the same bleed, plus the sign reflected in gloss paint — so "faintly tinted" on
+# its own let the growth run 12px into a black roof and LaMa repainted its top
+# edge as a white smear. A pixel counts as wall when its lightness is within this
+# many L units of the wall around the wordmark. Past the wall, the mask may
+# extend only WM_REG_CAR_HALO_PX: enough to take the red fringe off the car's
+# edge, not enough to make LaMa redraw the edge itself.
+WM_REG_WALL_TOL = float(os.environ.get("REBRAND_WM_REG_WALL_TOL", "14"))
+WM_REG_MAX_STRAY_PX = int(os.environ.get("REBRAND_WM_REG_MAX_STRAY", "150"))
+WM_REG_CAR_HALO_PX = int(os.environ.get("REBRAND_WM_REG_CAR_HALO", "2"))
+
+
+def _wm_registered_mask(shape, reg):
+    """Full-image inpaint mask: the placed design, limited to where it is showing.
+
+    `placed` says where the wordmark could be; `lik` says where its tint actually
+    is. Their overlap is the part of the sign not hidden behind the car — see the
+    block comment above WM_REG_MIN_SCORE for why the rest must not be touched."""
+    H, W = shape[:2]
+    lik, placed, L = reg["lik"], reg["placed"], reg["L"]
+    ox, oy = reg["origin"]
+    ell = lambda r: cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (2 * r + 1, 2 * r + 1))
+
+    envelope = cv2.dilate(placed, ell(WM_REG_ENVELOPE_PX))
+    strong = ((lik > WM_REG_VISIBLE) & (envelope > 0)).astype(np.uint8)
+    nn, lab, stt, _ = cv2.connectedComponentsWithStats(strong)
+    for i in range(1, nn):
+        if stt[i, cv2.CC_STAT_AREA] < WM_REG_MIN_SPECK_PX:
+            strong[lab == i] = 0
+    if not strong.any():
+        return np.zeros((H, W), np.uint8)
+
+    # Wall lightness, read off the untinted pixels just around the strokes. The
+    # sign is ON the wall, so most of what borders it is wall; the median is
+    # unmoved by the stretch of roof along one side.
+    soft = cv2.GaussianBlur(lik, (0, 0), 1.5)           # per-pixel tint is noisy
+    ring = (cv2.dilate(strong, ell(WM_REG_BLEED_PX)) > 0) & (strong == 0) & (soft < 0.08)
+    wall_like = np.ones(strong.shape, bool)
+    if int(ring.sum()) >= 50:
+        wall_like = np.abs(L - float(np.median(L[ring]))) < WM_REG_WALL_TOL
+
+    grown = strong
+    if reg["tint"] == "chroma" and WM_REG_BLEED_PX > 0:
+        reach = cv2.dilate(strong, ell(WM_REG_BLEED_PX)) > 0
+        # Stroke tips that fell just outside the envelope — the tail of the
+        # underline under "Trust" is drawn a little differently from studio to
+        # studio. Fully tinted, right beside the verified wordmark, and small:
+        # a large tinted blob this close would be a red car, and is left alone.
+        stray = ((lik > WM_REG_VISIBLE) & reach & (strong == 0)).astype(np.uint8)
+        nn, lab, stt, _ = cv2.connectedComponentsWithStats(stray)
+        for i in range(1, nn):
+            if stt[i, cv2.CC_STAT_AREA] <= WM_REG_MAX_STRAY_PX:
+                strong[lab == i] = 1
+        cand = (((soft > WM_REG_BLEED_LIK) & reach & wall_like) | (strong > 0)).astype(np.uint8)
+        # Keep only the faint pixels actually attached to a stroke.
+        nn, lab = cv2.connectedComponents(cand)
+        keep = np.unique(lab[strong > 0])
+        grown = np.isin(lab, keep[keep > 0]).astype(np.uint8)
+
+    local = cv2.dilate(grown * 255, ell(WM_REG_HALO_PX))
+    onto_car = cv2.dilate(strong * 255, ell(WM_REG_CAR_HALO_PX)) > 0
+    local[~(wall_like | onto_car)] = 0
+    m = np.zeros((H, W), np.uint8)
+    m[oy:oy + local.shape[0], ox:ox + local.shape[1]] = local
+    return m
+
+
+# --------------------------------------------------------------------------
+# Wall fill — taking the sign off the wall without asking LaMa
+# --------------------------------------------------------------------------
+# LaMa is the wrong tool for most of this job. It was asked to repaint the mask
+# from its surroundings, and what surrounds a wall sign on a pickup photo is a
+# pickup. Zoomed in on the 134 removals of the first registered version, the
+# pattern was plain (2026-12-05):
+#
+#   - where "Trust" had been, a grey hatched smudge — LaMa continuing the thin
+#     tail of the underline that the mask stopped short of
+#   - where the mask met a roof rail, the car's own colour poured into the wall
+#     as a blob the size of a hand
+#   - where it met a roll bar, black blotches
+#
+# None of that is a masking error; the masks were right. It is a generative
+# model inventing content for a region whose true content is known exactly:
+# THE WALL, a plain surface lit by a slow gradient. So the visible sign is
+# replaced by the wall interpolated from wall pixels only (_wm_smooth_from) —
+# deterministic, no model, and by construction unable to draw car into wall.
+#
+# The danger moves to the other side. A wall fill that lands on the car is a
+# hole in the car, where LaMa would at least have painted car back. The first
+# prototype cleaned every wall and bit into a tail-light, two roofs and a
+# windscreen sticker. So a pixel is only ever filled when ALL of these hold:
+#
+#   colour   it lies between the wall's colour and the sign's own, measured on
+#            this photo — a blend of the two, which is what antialiasing and
+#            JPEG make of a stroke edge. A tail-light is red but not that red.
+#   place    it belongs to a piece that sits inside the placed design.
+#   company  that piece touches nothing else tinted. A letter standing on the
+#            wall touches only wall. A letter running into a red roof, or a
+#            white roof in the dark studio, is fused with it pixel for pixel;
+#            there is no telling where one stops, and those pieces are NOT
+#            filled here. They go to LaMa with the old mask, which smears a
+#            little and does not punch holes.
+#
+# The split matters by studio: on light walls nearly every piece is clean and
+# LaMa is never called for the wordmark at all; in the dark studio "Trust" is
+# clean and a white pickup's roof usually cuts through "Encar".
+WM_FILL_FAINT = float(os.environ.get("REBRAND_WM_FILL_FAINT", "0.15"))
+WM_FILL_T_MIN = 0.12            # at least this much sign in the blend...
+WM_FILL_T_MAX = 1.40            # ...and no more than the sign itself, with slack
+WM_FILL_HUE_TOL = 14.0          # Lab units off the wall->sign colour line
+WM_FILL_INSIDE = 0.60           # share of a piece that must lie inside the design
+# ...and, tighter, on its strokes. Measured over 911 clean pieces from 170 photos:
+# 98% scored 0.96 or more. A lamp or a windscreen sticker sitting under a hidden
+# letter is a solid blob where the design has strokes and gaps, and lands at
+# 0.5-0.7 — it is not sign, and is touched by neither the wall fill nor LaMa.
+WM_FILL_ON_STROKES = float(os.environ.get("REBRAND_WM_FILL_ON_STROKES", "0.85"))
+# LaMa repaints from context, so a piece that is mostly letter with some car in
+# it may still go to LaMa at a lower bar than the wall fill, which may not.
+WM_FILL_ON_STROKES_LAMA = float(os.environ.get("REBRAND_WM_FILL_ON_STROKES_LAMA", "0.75"))
+WM_FILL_LAMA_GROW_PX = 4        # how far LaMa's mask reaches round a fused piece
+# How much of the ground just outside a piece has to be bare wall. The sign is
+# painted ON the wall, so a letter of it is bordered by wall wherever the car is
+# not in front; a sticker on a windscreen or a lamp in a tailgate is bordered by
+# car all the way round. Measured over 1,062 pieces on 167 photos: letters sit
+# at 0.45 and up, stickers and lamps at 0.09 and down.
+WM_FILL_WALL_CONTACT = float(os.environ.get("REBRAND_WM_FILL_WALL_CONTACT", "0.25"))
+# A letter may sit a few pixels off where the whole-design match put it: the
+# sign is seen at an angle, so one scale does not fit both ends of it, and the
+# script "Trust" wanders most. Shape is judged at the best slide within this
+# fraction of the design's width.
+WM_FILL_SLIDE_FRAC = 0.03
+# The MOAT: the band of wall just outside the strokes, far enough out that a
+# letter sitting a pixel or two off its template still leaves it bare. (from,
+# to) px for "Trust" — a script, which wanders more — and for "Encar". It has to
+# start close in: the letters of "Encar" stand about 8px apart, and a moat that
+# starts 5px out does not exist between them, so the walk in _wm_slab ran on to
+# the far end of the word and a roof line crossing "Enc" was painted out.
+# Starting at 3px is only safe because each letter is placed on its own
+# (_wm_fine_placement).
+WM_FILL_MOAT_PX = ((6.0, 10.0), (3.0, 6.0))
+# Below this share of the showing sign removed, the photo is left alone. Half a
+# sign taken off is not a cleaned photo, and once the result is hosted the bulk
+# pass will not come back to it.
+WM_FILL_MIN_COVERAGE = float(os.environ.get("REBRAND_WM_FILL_MIN_COVERAGE", "0.90"))
+# The CAR LINE (_wm_car_below). The sign is on the wall and the car stands in
+# front of it, so there is a line — the car's outline — below which nothing is
+# sign, whatever colour it is. Every test above this one asks "does this pixel
+# look like sign?", and a roof the colour of the sign answers yes: a cream roof
+# under a white "E" was painted black on 4 photos of 170, and a red cab lost
+# the corner the red "E" stood behind. Looks cannot settle it. Position can.
+WM_CAR_FREE_PX = 1.5            # this far from every stroke, a pixel that reads as wall is wall
+# ...but a pixel that reads as SOMETHING has to be further out before it is
+# believed. A letter glows: two pixels from a white stroke on a dark wall the
+# lightness is still 30 above the wall's, which is exactly what a pale roof
+# looks like. Measured on one photo, the glow alone drew a car line 20px up the
+# side of the "E".
+WM_CAR_EV_PX = 3.0
+WM_CAR_EV_L = 25.0              # lightness off the wall that means "something is here"
+WM_CAR_EV_LIK = 0.50            # ...or this much tint, well above what bleeds off a letter
+WM_CAR_MIN_GAP_PX = 4.0         # the car reaching this far above its first plain evidence is believed
+WM_CAR_MERGED_LIT = 0.50        # at least this far from wall towards the sign's lightness: could be letter
+WM_CAR_BLIND_PX = 3             # the edge of a stem, where a column can see neither ink nor wall
+WM_CAR_LONE_STEP_PX = 3.0       # columns whose outlines differ by more than this are not one sighting
+WM_CAR_LONE_RISE_PX = 8.0       # a lone sighting this far above, or below, every other near it is not believed
+# The SCRIPT has no car line: _wm_car_below reads the columns under "Encar".
+# What gives a car away up there is that it is SOLID — matter nowhere near the
+# wall's lightness, without the sign's tint, wider than any stroke of the
+# script in every direction. Thin-and-dark stands in for a stroke of the script
+# that lost its colour to JPEG, and a roof rail lying on a roof, the foot of an
+# antenna and the top edge of a cab are thin and dark too: of 162 removals two
+# had one of those painted out as script. So where solid matter stands in the
+# script's zone, nothing within a few pixels of it is taken for script.
+WM_SCRIPT_SOLID_FRAC = 0.09     # of the sign's width: wider than this both ways is not a stroke
+WM_SCRIPT_CAR_GUARD_PX = 5      # a rail on the roof, a fin standing on it
+# ...and a stroke that lost its colour did not lose its lightness with it (JPEG
+# keeps luma at full resolution), so it is no darker than the script's own ink,
+# with room for the gold deepening along the word. A black fin is three times that.
+WM_SCRIPT_DARK_T = 2.0
+# A piece left under the car line counts as sign left standing when it is on
+# the design's strokes, stands a letter's height, and this much of what borders
+# it is bare wall: a car is not surrounded by wall. (A pillar crossing a stroke
+# has wall down both sides and pillar at both ends — about 0.7.)
+WM_LEFT_UNDER_WALL = 0.80
+# Hand letters that run into the car to LaMa? Off: see remove_wordmark.
+WM_FILL_LAMA_FUSED = os.environ.get("REBRAND_WM_FILL_LAMA_FUSED", "0") == "1"
+WM_FILL_HALO_PX = 3
+WM_FILL_HALO_TOL = 22.0         # lightness: how far from wall a halo pixel may be
+WM_FILL_GUARD_PX = 2
+WM_FILL_CHROMA_BAND_PX = 8
+WM_FILL_MIN_REST_PX = 40        # smaller leftovers of the old mask are rims, not strokes
+_WM_STROKE_FRAC = None
+_WM_PIECE_LOG = None            # set to a list to collect per-piece measurements (analysis only)
+_WM_CAR_LOG = None              # set to a dict to collect the car line's columns (analysis only)
+_WM_DBG = None                  # set to a dict to collect the intermediate maps (analysis only)
+
+
+def _wm_stroke_frac():
+    """Thickest stroke of the design, as a fraction of its width."""
+    global _WM_STROKE_FRAC
+    if _WM_STROKE_FRAC is None:
+        g = _wm_glyph()
+        dt = cv2.distanceTransform((g > 0).astype(np.uint8), cv2.DIST_L2, 5)
+        _WM_STROKE_FRAC = 2.0 * float(dt.max()) / g.shape[1]
+    return _WM_STROKE_FRAC
+
+
+def _wm_best_overlap(piece, strokes, y0, x0, slack):
+    """How many pixels of `piece` (a boolean patch whose corner sits at y0, x0 of
+    `strokes`) land on the strokes at the best slide of up to `slack` px."""
+    ph, pw = piece.shape
+    win = np.zeros((ph + 2 * slack, pw + 2 * slack), np.float32)
+    ya, xa = y0 - slack, x0 - slack
+    sy0, sx0 = max(0, ya), max(0, xa)
+    sy1, sx1 = min(strokes.shape[0], ya + win.shape[0]), min(strokes.shape[1], xa + win.shape[1])
+    if sy1 <= sy0 or sx1 <= sx0:
+        return 0.0
+    win[sy0 - ya:sy1 - ya, sx0 - xa:sx1 - xa] = strokes[sy0:sy1, sx0:sx1]
+    return float(cv2.matchTemplate(win, piece.astype(np.float32), cv2.TM_CCORR).max())
+
+
+# The SCRIPT, on a light wall, read by lightness as well as by colour.
+# "Trust" is a hairline script in a gold that JPEG cannot hold: colour is
+# stored at half resolution, so a stroke three pixels wide comes out as a
+# smudge of its colour twice as wide and half as strong, or — overexposed — as
+# a grey line with no colour in it at all (L 205-230 on a wall of 255, a and b
+# within 4 of the wall's). The colour map then sees a blob, or nothing: on two
+# photos "rus" and the underline were left legible in pale grey after "Encar"
+# had gone. Lightness is stored at full resolution, and the stroke is plainly
+# there in it: darker than the wall, and thin.
+WM_SCRIPT_THIN_L = 40.0         # this much darker than the wall around it is a full stroke
+WM_SCRIPT_TIGHT_PX = 4          # the script's strokes wander this far off the template
+# A LINE THROUGH THE SIGN: an antenna, a roofline, a wire. It is thin and dark
+# like a stroke of the script, and where it crosses a red letter it takes on
+# the letter's colour (JPEG again), so every test passed it and it was painted
+# out with the letter — 249 of an antenna's 393 pixels, on a synthetic scene
+# that no real photo in the set happened to contain. What a stroke does not do
+# is run on, straight, well clear of the design.
+WM_LINE_MIN_LEN_PX = 14
+WM_LINE_MAX_OFF_PX = 2.0        # how far its pixels may lie off a straight line
+WM_LINE_CLEAR_PX = 12           # beyond the design's reach by this much is "well clear"
+
+
+def _wm_thin_dark(reg, wide=False):
+    """0..1: darker than its surroundings and thin (a black top-hat on lightness).
+
+    "Thin" is a width, and there are two of them. Up to 4.5% of the sign's
+    width is one stroke of the script, and that is all that may be believed
+    anywhere near it: at 7% a roof rail, the fin of an antenna and the edge of
+    a cab all pass for script, fused with it, and nine photos that had come
+    clean were refused. `wide` is for the places where the script's strokes
+    crowd into one blob (the bar of the "T" into the "r"), and is only ever
+    read where the placed template says the script's ink is."""
+    key = "thin_wide" if wide else "thin_all"
+    if key not in reg:
+        L = reg["L"]
+        k = (max(9, int(round(0.07 * reg["w"]))) if wide else max(7, int(round(0.045 * reg["w"])))) | 1
+        hat = cv2.morphologyEx(L, cv2.MORPH_CLOSE, cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (k, k))) - L
+        reg[key] = np.clip(hat / WM_SCRIPT_THIN_L, 0, 1).astype(np.float32)
+    return reg[key]
+
+
+def _wm_through_lines(thin, placed, reach_px):
+    """Pixels of thin dark lines that cross the design and run on beyond it.
+
+    A line is taken from what shows of it CLEAR of the strokes, where nothing
+    of the sign can be confused with it, fitted, and followed across the design
+    only between the first and the last place it was actually seen. So a line
+    that stops short of a letter is not drawn on through it."""
+    T = thin > 0.5
+    H, W = T.shape
+    ink = placed > 0
+    clear = T & ~_dil(ink, 3)
+    near, far = _dil(ink, reach_px + 2), _dil(ink, reach_px + WM_LINE_CLEAR_PX)
+    nn, lab, stt, _ = cv2.connectedComponentsWithStats(clear.astype(np.uint8), connectivity=8)
+    out = np.zeros((H, W), np.uint8)
+    cy_all, cx_all = np.where(clear)
+    for i in range(1, nn):
+        if stt[i, cv2.CC_STAT_AREA] < WM_LINE_MIN_LEN_PX:
+            continue
+        x, y, w, h = (stt[i, cv2.CC_STAT_LEFT], stt[i, cv2.CC_STAT_TOP],
+                      stt[i, cv2.CC_STAT_WIDTH], stt[i, cv2.CC_STAT_HEIGHT])
+        m = lab[y:y + h, x:x + w] == i
+        if int((m & near[y:y + h, x:x + w]).sum()) < 4 or int((m & ~far[y:y + h, x:x + w]).sum()) < 6:
+            continue
+        ys, xs = np.where(m)
+        ys, xs = ys + y, xs + x
+        vx, vy, cx, cy = [float(v) for v in cv2.fitLine(
+            np.column_stack([xs, ys]).astype(np.float32), cv2.DIST_L2, 0, 0.01, 0.01).ravel()]
+        t = (xs - cx) * vx + (ys - cy) * vy
+        off = np.abs((xs - cx) * vy - (ys - cy) * vx)
+        if float(t.max() - t.min()) < WM_LINE_MIN_LEN_PX or float(np.percentile(off, 90)) > WM_LINE_MAX_OFF_PX:
+            continue
+        # every clear sighting of this same line, on either side of the design
+        on = np.abs((cx_all - cx) * vy - (cy_all - cy) * vx) <= 1.5
+        ta = (cx_all[on] - cx) * vx + (cy_all[on] - cy) * vy
+        t0, t1 = float(ta.min()) - 3.0, float(ta.max()) + 3.0
+        cv2.line(out, (int(round(cx + vx * t0)), int(round(cy + vy * t0))),
+                 (int(round(cx + vx * t1)), int(round(cy + vy * t1))), 255, 3)
+    return (out > 0) & _dil(T, 1) & far
+
+
+def _wm_fill_lik(reg):
+    """The map the REMOVAL reads: reg["lik"], plus thin-and-dark around the
+    script when the sign is the coloured one. Acceptance never sees this map —
+    "thin and dark" is true of an antenna and a roofline too, and the figures
+    for false acceptance were measured on colour alone."""
+    if "lik_fill" in reg:
+        return reg["lik_fill"]
+    lik = reg["lik"]
+    if reg["tint"] == "chroma" and len(reg["parts"]) > 1:
+        thin = _wm_thin_dark(reg)
+        stroke = max(4.0, _wm_stroke_frac() * reg["w"])
+        grow = max(4, int(round(0.05 * reg["w"]))) + WM_REG_ENVELOPE_PX + int(round(0.6 * stroke))
+        zone = _dil(reg["parts"][0] > 0, grow)
+        lik = lik.copy()
+        lik[zone] = np.maximum(lik, thin)[zone]
+        reg["thin"] = np.where(zone, thin, 0).astype(np.float32)
+    reg["lik_fill"] = lik
+    return lik
+
+
+# How well a letter must match, somewhere within its slack, to be placed on its
+# own evidence. Raised once to 0.60/0.50 to stop a half-hidden letter wandering
+# in a synthetic scene; on the photos that left only "r" trusted, every other
+# letter took r's correction, and 12 removals of 204 turned into refusals.
+WM_PLACE_SURE = 0.40
+WM_PLACE_SURE_SCRIPT = 0.35
+WM_PLACE_OFF_LINE_PX = 3        # further than this from the line the letters make: not believed
+
+
+def _wm_slide(lik, tmpl, nx, ny, slack):
+    """Slide a template round its nominal corner (nx, ny) in `lik`.
+    Returns (dx, dy, best score, score where it nominally sits)."""
+    th, tw = tmpl.shape
+    sx0, sy0 = max(0, nx - slack), max(0, ny - slack)
+    sx1, sy1 = min(lik.shape[1], nx + tw + slack), min(lik.shape[0], ny + th + slack)
+    if sy1 - sy0 <= th or sx1 - sx0 <= tw or not tmpl.any() or tmpl.all():
+        return 0, 0, -1.0, -1.0
+    r = np.nan_to_num(cv2.matchTemplate(lik[sy0:sy1, sx0:sx1], tmpl.astype(np.float32), cv2.TM_CCOEFF_NORMED),
+                      nan=-1.0, posinf=-1.0, neginf=-1.0)
+    _, best, _, loc = cv2.minMaxLoc(r)
+    iy, ix = ny - sy0, nx - sx0
+    nom = float(r[iy, ix]) if 0 <= iy < r.shape[0] and 0 <= ix < r.shape[1] else -1.0
+    return (sx0 + loc[0]) - nx, (sy0 + loc[1]) - ny, float(best), nom
+
+
+def _wm_stamp(dst, tmpl, x, y):
+    """OR a boolean template into `dst` with its corner at (x, y), clipped."""
+    th, tw = tmpl.shape
+    xa, ya, xb, yb = max(0, x), max(0, y), min(dst.shape[1], x + tw), min(dst.shape[0], y + th)
+    if xb > xa and yb > ya:
+        dst[ya:yb, xa:xb] |= tmpl[ya - y:yb - y, xa - x:xb - x].astype(np.uint8) * 255
+
+
+def _wm_fine_placement(reg):
+    """The design placed letter by letter: (all of it, ["Trust", "Encar"]).
+
+    The whole-design match fits one scale and one position. The sign hangs on a
+    wall the camera sees at an angle, so its near end is larger than its far
+    end, and a placement that fits "car" can sit eight pixels off "E" and off
+    the script above it — enough for a letter to fail every shape test and be
+    left standing ("st" and the underline, on 3 photos of 170), and enough to
+    force the moat so far out that it vanishes between letters.
+
+    So each letter of "Encar" slides on its own, and "Trust" slides and is
+    resized. A letter the car hides has nothing to hold on to and takes its
+    neighbour's correction instead. This is used for REMOVAL only: acceptance is
+    still scored on the rigid placement, because five letters free to move can
+    find a fit in any texture, and the 0-in-74 false-accept figure was measured
+    without that freedom."""
+    if "fine" in reg:
+        return reg["fine"]
+    lik = _wm_fill_lik(reg)
+    slack = max(4, int(round(0.05 * reg["w"])))
+    out = []
+    for pi, P in enumerate(reg["parts"]):
+        one = np.zeros(lik.shape[:2], np.uint8)
+        ys, xs = np.where(P > 0)
+        if len(xs) == 0:
+            out.append(one)
+            continue
+        if pi == 0 and len(reg["parts"]) > 1:
+            x0, x1, y0, y1 = xs.min(), xs.max() + 1, ys.min(), ys.max() + 1
+            crop = (P[y0:y1, x0:x1] > 0).astype(np.uint8)
+            cx, cy = (x0 + x1) / 2.0, (y0 + y1) / 2.0
+            best = (-1.0, crop, x0, y0)
+            base = None
+            for sc in (1.0, 0.92, 0.96, 1.04, 1.08, 1.12):
+                t = crop if sc == 1.0 else (cv2.resize(crop * 255, None, fx=sc, fy=sc,
+                                                       interpolation=cv2.INTER_LINEAR) > 110).astype(np.uint8)
+                nx, ny = int(round(cx - t.shape[1] / 2.0)), int(round(cy - t.shape[0] / 2.0))
+                dx, dy, sco, nom = _wm_slide(lik, t, nx, ny, slack)
+                if sc == 1.0:
+                    base = nom
+                if sco > best[0]:
+                    best = (sco, t, nx + dx, ny + dy)
+            if best[0] >= WM_PLACE_SURE_SCRIPT and base is not None and best[0] > base + 0.02:
+                _wm_stamp(one, best[1], best[2], best[3])
+            else:
+                one = (P > 0).astype(np.uint8) * 255
+            out.append(one)
+            continue
+        nn, lab, stt, cen = cv2.connectedComponentsWithStats((P > 0).astype(np.uint8), connectivity=8)
+        order = sorted(range(1, nn), key=lambda i: cen[i][0])
+        moves = []
+        for i in order:
+            x, y, w, h = (stt[i, cv2.CC_STAT_LEFT], stt[i, cv2.CC_STAT_TOP],
+                          stt[i, cv2.CC_STAT_WIDTH], stt[i, cv2.CC_STAT_HEIGHT])
+            t = (lab[y:y + h, x:x + w] == i).astype(np.uint8)
+            dx, dy, sco, nom = _wm_slide(lik, t, x, y, slack)
+            sure = sco >= WM_PLACE_SURE
+            moves.append([t, x, y, (dx, dy) if (sure and sco > nom + 0.02) else (0, 0), sure, x + w / 2.0])
+        # The corrections are not five independent numbers. The sign is flat and
+        # seen at an angle, so they run in a straight line along the word: on
+        # 12 photos measured, "E" wanted to go up 1-4px and "r" down 3-7px, in
+        # step. Two things follow. A letter that cannot be placed (hidden, or
+        # half behind a roof, where it correlates best wherever its template
+        # overlaps the stump most) takes its place on that line — not its
+        # neighbour's correction, which three letters along is 5px wrong and
+        # left "E" and "n" standing on 12 photos of 204. And a letter that
+        # thinks it can be placed but sits well off the line is wrong.
+        held = [k for k, m in enumerate(moves) if m[4]]
+        trend = None
+        if len(held) >= 3:
+            cx = np.array([moves[k][5] for k in held], np.float32)
+            trend = []
+            for a in (0, 1):
+                v = np.array([moves[k][3][a] for k in held], np.float32)
+                sl = [(v[j] - v[i]) / (cx[j] - cx[i]) for i in range(len(held)) for j in range(i + 1, len(held))]
+                m_ = float(np.median(sl))                       # Theil-Sen: one wild letter cannot tilt it
+                trend.append((m_, float(np.median(v - m_ * cx))))
+        for k, m in enumerate(moves):
+            if trend is not None:
+                on_line = tuple(int(round(tm * m[5] + tc)) for tm, tc in trend)
+                if not m[4] or max(abs(m[3][0] - on_line[0]), abs(m[3][1] - on_line[1])) > WM_PLACE_OFF_LINE_PX:
+                    m[3] = (int(np.clip(on_line[0], -slack, slack)), int(np.clip(on_line[1], -slack, slack)))
+            elif not m[4] and held:
+                m[3] = moves[min(held, key=lambda j: abs(j - k))][3]
+            _wm_stamp(one, m[0], m[1] + m[3][0], m[2] + m[3][1])
+        out.append(one)
+    placed = np.zeros(lik.shape[:2], np.uint8)
+    for one in out:
+        placed |= one
+    reg["fine"] = (placed, out)
+    return reg["fine"]
+
+
+def _wm_car_below(parts, lik, L8, wall_l, stroke, thin_map=False):
+    """Pixels at or below the car's outline, under and beside "Encar".
+
+    Returns (below, gap, merged): the car, the sign seen through it, and a
+    likelihood for letter the tint map could not see (zero elsewhere).
+
+    Read column by column, from the top of the word down, from two kinds of
+    pixel that cannot be mistaken:
+      - away from every stroke the design says WALL. Tint there, or lightness
+        that is not the wall's, is something standing in front of it;
+      - in the core of a stroke the design says INK. No ink there is a letter
+        hidden behind something.
+    The first such evidence in a column is where the car begins, and everything
+    below it is car — its windows too, which on a dark wall look exactly like
+    wall. One kind of pixel says nothing: ink where the design says ink. That
+    is the letter, or a roof of the letter's colour, and the column cannot tell.
+    So when a column's evidence begins directly under such a run, the outline is
+    somewhere inside the run, and it is taken from the nearest columns that DO
+    see it — the gaps between letters, the counters, the wall left of the "E" —
+    and drawn across as a straight line. A roofline is close enough to straight
+    over the width of one letter.
+
+    `thin_map` says the tint map is the white top-hat, which passes only what
+    is THIN. A white letter standing on a white roof is not thin where the two
+    meet: the bar of the "E" and the arch of the "n" are one mass with the roof
+    for up to nine rows above it, and read as "no ink" exactly like the roof
+    does. Taken at its word that put the outline at the top of the stump and
+    left the stump standing — a quarter of the visible sign in one test scene,
+    reported as a finished job. So the outline is drawn twice: once believing
+    "no ink" (which can only err upward, so it protects), and once believing it
+    only where the pixel is DARK, which a letter never is. Where the second
+    outline is lower and is vouched for by columns that see the roof exactly,
+    the rows between the two are letter — provided bare wall lies on both
+    sides of them along the row. The corner of a cab, which a straight line
+    between two gaps would cut off just the same, has car on one side."""
+    H, W = lik.shape[:2]
+    below = np.zeros((H, W), bool)
+    merged = np.zeros((H, W), np.float32)
+    E = parts[-1] > 0
+    ys, xs = np.where(E)
+    if len(xs) == 0:
+        return below, below, merged
+    top, bot = max(0, int(ys.min()) - 1), int(ys.max())
+    limit = min(H - 1, bot + max(6, int(round(stroke))))
+    xa, xb = max(0, int(xs.min()) - 8), min(W, int(xs.max()) + 9)
+    ink = np.zeros((H, W), bool)
+    for P in parts:
+        ink |= P > 0
+    dist = cv2.distanceTransform((~ink).astype(np.uint8), cv2.DIST_L2, 3)
+    core = cv2.erode(E.astype(np.uint8), _ell(2)) > 0
+    off_wall = np.abs(L8 - wall_l) >= WM_CAR_EV_L
+    no_ink = core & (lik < WM_FILL_FAINT)
+    seen = core & (lik >= WM_REG_VISIBLE)                 # ink where ink belongs: says nothing
+    free_car = (dist >= WM_CAR_EV_PX) & ((lik > WM_CAR_EV_LIK) | off_wall)
+    sign_l = None
+    if int(seen.sum()) >= 30:
+        # Closer in than that, only what is as far from the wall as the sign
+        # itself: a roof-rack bar crossing the 4px gap between two letters is
+        # as bright there as it is anywhere, and a letter's glow is not. This
+        # is what lets the gaps between letters see a rack at all.
+        sign_l = float(np.median(L8[seen]))
+        gap_l = max(WM_CAR_EV_L, 0.5 * abs(sign_l - wall_l))
+        free_car |= (dist >= WM_CAR_FREE_PX) & (np.abs(L8 - wall_l) >= gap_l)
+    wall = (dist >= WM_CAR_FREE_PX) & (lik < WM_REG_VISIBLE) & ~off_wall
+    # Clear of every stroke, off the wall's lightness, and carrying none of the
+    # sign's tint: whatever this is, it is not a letter sitting off its template.
+    plain = (dist >= WM_CAR_EV_PX) & off_wall & (lik < WM_FILL_FAINT)
+    n = limit - top + 1
+    reach = max(12, int(round(0.30 * (int(xs.max()) - int(xs.min()) + 1))))
+    rows = np.arange(H, dtype=np.float32)[:, None]
+
+    def outline(hidden):
+        car = free_car | hidden
+        first = np.full(W, np.inf)
+        low = np.zeros(W)
+        exact = np.zeros(W, bool)
+        for x in range(xa, xb):
+            c, w_, s_ = car[top:limit + 1, x], wall[top:limit + 1, x], seen[top:limit + 1, x]
+            cr, hd, pl = core[top:limit + 1, x], hidden[top:limit + 1, x], plain[top:limit + 1, x]
+            y = 0
+            while y < n:
+                # three rows of it, not a speck; and not ink that merely sits a
+                # pixel off its template, which has visible letter below it and
+                # bare wall below that
+                if c[y] and int(c[y:y + 4].sum()) >= min(3, n - y) and not w_[y:y + 3].any():
+                    nc = int(cr[y:].sum())
+                    if nc < 4 or int(hd[y:].sum()) >= 0.6 * nc or not w_[y:].any():
+                        break
+                    # ...which is a worry about the sign's own ink only. A silver
+                    # bracket above a red roof rail is no letter, though the
+                    # rail under it reads as one and a white cab below that
+                    # reads as wall; turned away here, it left a rail and a lamp
+                    # standing where a hidden "E" would be to be counted as sign.
+                    if int(pl[y:y + 4].sum()) >= min(3, n - y):
+                        break
+                y += 1
+            if y >= n:
+                continue
+            # Seen exactly only if bare wall lies right above it. Anything else
+            # above — visible ink, or the rim of a stroke, which is neither wall
+            # nor core and says nothing for the whole height of a stem — and the
+            # outline may be anywhere up to the last bare wall.
+            k = y - 1
+            while k >= max(0, y - 3) and not (w_[k] or s_[k]):
+                k -= 1
+            if y == 0 or (k >= 0 and w_[k]):
+                exact[x] = True
+                low[x] = y + top
+            else:
+                while k >= 0 and not w_[k]:
+                    k -= 1
+                low[x] = k + 1 + top
+            first[x] = y + top
+        # Columns that see the outline. A column that sees NO car is not one of
+        # them: on a dark wall a black roof rack and a dark window read as wall,
+        # and "nothing here" from such a column pulled the line down off a roof.
+        # With an outline on one side only, the line is held level from that side.
+        cols = np.where(exact & np.isfinite(first))[0]
+        # ...and not a column that stands alone against its neighbours. Where a
+        # letter sits three rows off its template, one column down the edge of
+        # its stem finds "no ink" at the top and nothing to contradict it below,
+        # and reports a car 30 rows above where the columns on either side see
+        # bare wall. As a source that one column tilted the outline across both
+        # stems of an "n" and left the letter standing. A car has width: its
+        # outline is seen by more than two columns, or agrees with those near it.
+        if len(cols) > 2:
+            keep = np.ones(len(cols), bool)
+            brk = np.where((np.diff(cols) > 1) | (np.abs(np.diff(first[cols])) > WM_CAR_LONE_STEP_PX))[0] + 1
+            runs = np.split(np.arange(len(cols)), brk)
+            wide = np.zeros(len(cols), bool)
+            for run in runs:
+                wide[run] = len(run) > 2
+            for run in runs:
+                if len(run) > 2:
+                    continue
+                top_ = float(first[cols[run]].max())
+                sides = []
+                for side in (np.arange(run[0] - 1, -1, -1), np.arange(run[-1] + 1, len(cols))):
+                    side = side[np.abs(cols[side] - cols[run[0]]) <= reach]
+                    if len(side):
+                        # the nearest sighting more than two columns wide, else
+                        # the nearest of any: two lone columns do not vouch for
+                        # each other, and an antenna 60px away does not either
+                        w_ = side[wide[side]]
+                        sides.append(float(first[cols[w_[0] if len(w_) else side[0]]]))
+                bot_ = float(first[cols[run]].min())
+                if sides and (all(top_ < v - WM_CAR_LONE_RISE_PX for v in sides)
+                              or all(bot_ > v + WM_CAR_LONE_RISE_PX for v in sides)):
+                    keep[run] = False
+            cols = cols[keep]
+        line = first.copy()
+        vouched = exact & np.isfinite(first)
+        for x in np.where(np.isfinite(first) & ~exact)[0]:
+            i = int(np.searchsorted(cols, x))
+            l = cols[i - 1] if i > 0 and x - cols[i - 1] <= reach else None
+            r = cols[i] if i < len(cols) and cols[i] - x <= reach else None
+            if l is None and r is None:
+                continue
+            vouched[x] = True
+            if l is not None and r is not None:
+                v = first[l] + (first[r] - first[l]) * (x - l) / float(r - l)
+            else:
+                v = first[l if l is not None else r]
+            v = min(max(v, low[x]), first[x])
+            if first[x] - v >= WM_CAR_MIN_GAP_PX:
+                line[x] = v
+        return line, vouched, (first, low, exact)
+
+    def under(line):
+        # One column on its own is noise, and a one-pixel stripe of letter left
+        # standing is worse than what this is here to prevent.
+        big = np.where(np.isfinite(line), line, 1e6)
+        pad = np.pad(big, 2, mode="edge")
+        med = np.median(np.stack([pad[i:i + W] for i in range(5)]), axis=0)
+        m = rows >= (med[None, :] - 1.0)
+        m[:, :xa] = False
+        m[:, xb:] = False
+        return m, med
+
+    line, _, (first, low, exact) = outline(no_ink)
+    below, med = under(line)
+    if thin_map and sign_l is not None and abs(sign_l - wall_l) >= 2 * WM_CAR_EV_L:
+        lit = (L8 - wall_l) / (sign_l - wall_l)
+        dark = no_ink & (lit < WM_CAR_MERGED_LIT)
+        if int(dark.sum()) != int(no_ink.sum()):
+            line2, vouched, _ = outline(dark)
+            sure, med2 = under(np.where(vouched, line2, line))
+            stump = below & ~sure & _wm_between(free_car | dark | wall, wall)
+            if _WM_CAR_LOG is not None:
+                _WM_CAR_LOG.update(line2=line2, vouched=vouched, stump=stump, sure=sure)
+            if stump.any():
+                below = (below | sure) & ~stump
+                take = stump & _dil(E, 1) & (lit >= WM_CAR_MERGED_LIT)
+                merged[take] = np.clip(lit[take], 0, 1)
+                med = np.where(np.isfinite(med2), med2, med)
+    # The columns down the edge of a stem see nothing at all: their pixels are
+    # neither the core of a stroke nor clear of one, so they have no outline of
+    # their own, and a roof strip was painted over three pixels wide exactly
+    # there while the columns on both sides knew it for car. What stands beside
+    # them decides. With car on one side only, that side wins: a sliver of
+    # letter left at the end of a roof is a blemish, a sliver of roof painted
+    # as wall is damage.
+    blind = ~core & (dist < WM_CAR_FREE_PX)
+    k = np.ones((1, 2 * WM_CAR_BLIND_PX + 1), np.uint8)
+    below |= (cv2.dilate(below.astype(np.uint8), k) > 0) & blind
+    if _WM_CAR_LOG is not None:
+        _WM_CAR_LOG.update(first=first, low=low, exact=exact, line=line, med=med, top=top, limit=limit, xa=xa, xb=xb)
+    # Below the line is not all car: a roof rail stands off the roof, and the
+    # letters show through the gap under it. That is sign we are choosing not
+    # to touch, and it has to be owned up to. Ink below the line with bare wall
+    # on both sides of it is seen THROUGH the car; ink with car on either side
+    # is the car — the rail itself, the same silver as the letters.
+    gap = below & seen & _wm_between(free_car | no_ink | wall, wall)
+    return below, gap, merged
+
+
+def _wm_last_seen(flag, value):
+    """For each pixel, `value` at the nearest flagged pixel to its left on the
+    same row (itself included); False where there is none."""
+    h, w = flag.shape
+    idx = np.maximum.accumulate(np.where(flag, np.arange(w)[None, :], -1), axis=1)
+    return value[np.arange(h)[:, None], np.clip(idx, 0, w - 1)] & (idx >= 0)
+
+
+def _wm_between(flag, value):
+    """Pixels whose nearest flagged pixel on BOTH sides along the row has `value`."""
+    return _wm_last_seen(flag, value) & _wm_last_seen(flag[:, ::-1], value[:, ::-1])[:, ::-1]
+
+
+def _wm_slab(moat, moat_tinted):
+    """Where the tint is a slab of something rather than a stroke of the sign.
+
+    Walk out from a pixel in two opposite directions until the moat. Beside a
+    letter on the wall the moat is bare on at least one side of every such pair.
+    Under the design, a roof, a rail, a pillar, a lamp or a sticker carries on
+    through the moat both ways — that is what makes it a slab. Rows, columns
+    and both diagonals are tried, since pillars and rails cross at a slant.
+
+    Local on purpose: an antenna through the "n" costs the pixels at the
+    crossing, not the letter. An area test (how much of the moat near here is
+    tinted) could not do this — under a roof strip 20px deep the moat is half
+    wall and half window, and the roof got painted over."""
+    hv = _wm_between(moat, moat_tinted) | _wm_between(moat.T, moat_tinted.T).T
+    h, w = moat.shape
+    side = int(np.ceil(np.hypot(h, w))) + 2
+    M = cv2.getRotationMatrix2D((w / 2.0, h / 2.0), 45, 1.0)
+    M[0, 2] += side / 2.0 - w / 2.0
+    M[1, 2] += side / 2.0 - h / 2.0
+    Mi = cv2.invertAffineTransform(M)
+
+    def turn(m):
+        return cv2.warpAffine(m.astype(np.uint8), M, (side, side), flags=cv2.INTER_NEAREST) > 0
+
+    rm, rt = turn(moat), turn(moat_tinted)
+    dg = _wm_between(rm, rt) | _wm_between(rm.T, rt.T).T
+    return hv | (cv2.warpAffine(dg.astype(np.uint8), Mi, (w, h), flags=cv2.INTER_NEAREST) > 0)
+
+
+def _wm_sign_pixels(reg, crop):
+    """Which pixels are sign-on-wall, certain enough to paint wall over.
+
+    Returns (fill, known, ctx) as boolean maps in `lik` coordinates — the pixels
+    to replace, the wall pixels to interpolate from, and what the fill needs —
+    or None when the scene cannot be read at all. `fill` may be empty: every
+    piece of the sign fused with the car. ctx then still says which pieces are
+    sign that LaMa should take ("fused") and which are not sign and must be left
+    alone by everyone ("not_sign"). See the block comment above."""
+    lik, L8 = _wm_fill_lik(reg), reg["L"]
+    thin = reg.get("thin")
+    placed, parts = _wm_fine_placement(reg)
+    stroke = max(4.0, _wm_stroke_frac() * reg["w"])
+    through = _wm_through_lines(_wm_thin_dark(reg), placed, WM_REG_ENVELOPE_PX + int(round(0.6 * stroke)))
+    if through.any() and lik is not reg["lik"]:
+        lik = lik.copy()
+        lik[through] = reg["lik"][through]          # not a stroke of the script, however thin and dark
+    lab = cv2.cvtColor(crop, cv2.COLOR_BGR2LAB).astype(np.float32)
+    Ls, A, B = lab[:, :, 0] * (100.0 / 255.0), lab[:, :, 1] - 128.0, lab[:, :, 2] - 128.0
+    tint, faint = lik > WM_REG_VISIBLE, lik > WM_FILL_FAINT
+    soft = cv2.GaussianBlur(lik, (0, 0), 1.5)
+    env = _dil(placed > 0, WM_REG_ENVELOPE_PX)
+    reach_px = WM_REG_ENVELOPE_PX + int(round(0.6 * stroke))
+    reach = _dil(placed > 0, reach_px)
+    # Tinted BODIES clear of the design: car, lamps, other signage. Opened so a
+    # thin tail of the underline does not count as one.
+    bodies = cv2.morphologyEx((tint & ~reach).astype(np.uint8), cv2.MORPH_OPEN, _ell(2)) > 0
+
+    s0 = tint & env
+    if int(s0.sum()) < WM_REG_MIN_SPECK_PX:
+        return None
+    ring = _dil(s0, max(12, int(round(stroke)))) & ~_dil(s0, 2) & (soft < 0.08) & ~_dil(bodies, 3)
+    if int(ring.sum()) < 50:
+        return None
+    wall_l = float(np.median(L8[ring]))
+    wall_like = np.abs(L8 - wall_l) < WM_REG_WALL_TOL
+    near_wall = np.abs(L8 - wall_l) < 40.0
+    wsel = ring & wall_like
+    if int(wsel.sum()) < 30:
+        wsel = ring
+    WL, WA, WB = float(np.median(Ls[wsel])), float(np.median(A[wsel])), float(np.median(B[wsel]))
+    wall_lik = float(np.median(lik[wsel]))
+    below, seen_through, merged = _wm_car_below(parts, lik, L8, wall_l, stroke, thin_map=reg["tint"] == "bright")
+    car_s = np.zeros(tint.shape, bool)          # see WM_SCRIPT_SOLID_FRAC
+    if len(parts) > 1:
+        k = max(9, int(round(WM_SCRIPT_SOLID_FRAC * reg["w"]))) | 1
+        matter = (np.abs(L8 - wall_l) >= WM_CAR_EV_L) & (reg["lik"] < WM_FILL_FAINT)
+        matter = cv2.morphologyEx(matter.astype(np.uint8), cv2.MORPH_OPEN,
+                                  cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (k, k))) > 0
+        car_s = (_dil(matter, WM_SCRIPT_CAR_GUARD_PX) & _dil(parts[0] > 0, reach_px)
+                 & ~_dil(parts[-1] > 0, WM_REG_ENVELOPE_PX + 2))
+    if thin is not None:
+        # Where the script's strokes run together, on the template's word for
+        # it — and only where the colour has gone, which is the case this is
+        # for. Dark pixels of some other hue there are JPEG's overshoot in the
+        # thick of "st"; given tint they fail the colour test in a mesh fine
+        # enough to count as one solid body, and the letters round it are then
+        # left standing to keep clear of it.
+        on_script = _dil(parts[0] > 0, 2) & ~through & (np.hypot(A - WA, B - WB) <= WM_FILL_HUE_TOL)
+        blob = np.where(on_script, _wm_thin_dark(reg, wide=True), 0).astype(np.float32)
+        thin = np.maximum(thin, blob)
+        merged = np.maximum(merged, blob)
+    if merged.any():
+        # letter the top-hat could not tell from the roof it stands on
+        lik = np.maximum(lik, merged)
+        tint, faint = lik > WM_REG_VISIBLE, lik > WM_FILL_FAINT
+        soft = cv2.GaussianBlur(lik, (0, 0), 1.5)
+
+    # colour: on the line from wall to this part's own colour
+    gate = np.zeros(tint.shape, bool)
+    col = np.zeros(tint.shape, bool)
+    dark_s = np.zeros(tint.shape, bool)         # see WM_SCRIPT_DARK_T
+    for pi, P in enumerate(parts):
+        core_px = tint & (P > 0) & ~below & ~car_s & ~_dil(bodies, max(2, int(round(0.5 * stroke))))
+        if int(core_px.sum()) < 25:
+            continue
+        # The script's colour is read off its COLOUR. Ranked by the fill map,
+        # the "least blended" pixels of a script lying across a black cab are
+        # the cab — thin, dark, top of the scale — and the cab then passes for
+        # the sign's own ink.
+        rank = reg["lik"] if (pi == 0 and thin is not None) else lik
+        sel = core_px & (rank >= np.percentile(rank[core_px], 60))   # least-blended pixels
+        SL, SA, SB = float(np.median(Ls[sel])), float(np.median(A[sel])), float(np.median(B[sel]))
+        d_l, cab = SL - WL, np.array([SA - WA, SB - WB], np.float32)
+        cmag = float(np.hypot(cab[0], cab[1]))
+        if abs(d_l) < 6 and cmag < 8:
+            continue                                                 # sign indistinguishable from wall
+        ok = faint.copy()
+        if abs(d_l) >= 6:
+            t_l = (Ls - WL) / d_l
+            # "Trust" is a script with a colour gradient along it; no upper bound there.
+            # The white sign is lit from one side — its "E" can be half as bright
+            # again as its "r" — and what keeps a white roof out of it is that
+            # the tint map only passes what is thin, not how bright it is.
+            hi = 3.0 if (pi == 0 or cmag < 8) else WM_FILL_T_MAX
+            ok &= (t_l >= (WM_FILL_T_MIN if cmag < 8 else -0.15)) & (t_l <= hi)
+        if cmag >= 8:
+            u = cab / cmag
+            pa, pb = A - WA, B - WB
+            along = (pa * u[0] + pb * u[1]) / cmag
+            # A stroke of the script may have lost its colour; it may not have
+            # gained another one.
+            lo = np.where(thin > WM_REG_VISIBLE, -0.15, WM_FILL_T_MIN) if (pi == 0 and thin is not None) else WM_FILL_T_MIN
+            # Nor is there one colour to measure the script against: its gold
+            # deepens along the word, and where JPEG pooled the colour of two
+            # strokes a pixel carries twice what the stroke's own centre does.
+            ok &= (along >= lo) & (along <= (3.0 if pi == 0 else WM_FILL_T_MAX)) & (
+                np.abs(pb * u[0] - pa * u[1]) <= WM_FILL_HUE_TOL)
+            if pi == 0 and thin is not None and abs(d_l) >= 6:
+                dark_s = (thin > WM_REG_VISIBLE) & (along < WM_FILL_T_MIN) & (t_l > WM_SCRIPT_DARK_T)
+        else:
+            ok &= np.hypot(A - WA, B - WB) <= WM_FILL_HUE_TOL + cmag
+        col |= ok
+        # The thin script may sit a few pixels off the template; the bold word does not.
+        gate |= ok & _dil(P > 0, reach_px if pi == 0 else WM_REG_ENVELOPE_PX + 2)
+    through = through | dark_s
+    gate &= ~below & ~through & ~car_s
+    if _WM_DBG is not None:
+        _WM_DBG.update(gate_col=gate.copy(), col=col.copy(), tint=tint.copy(), thin=thin, through=through)
+
+    # Tinted pixels the colour test dropped. JPEG noise inside a stroke comes as
+    # small islands ringed by sign or wall, and is taken back in. Anything else —
+    # a body that runs on out of the design, an island hugging the car — stays out.
+    other = (tint & ~gate).astype(np.uint8)
+    nn, labc, stt, _ = cv2.connectedComponentsWithStats(other, connectivity=8)
+    big = max(60, int(0.5 * stroke * stroke))
+    real = np.zeros(nn, bool)
+    real[np.unique(labc[bodies])] = True
+    real[0] = False
+    for i in range(1, nn):
+        if real[i]:
+            continue
+        if stt[i, cv2.CC_STAT_AREA] > big:
+            real[i] = True
+    body = real[labc] | bodies      # tinted matter with substance: car, lamp, sticker
+    for i in range(1, nn):
+        if real[i]:
+            continue
+        x, y, w, h = (stt[i, cv2.CC_STAT_LEFT], stt[i, cv2.CC_STAT_TOP],
+                      stt[i, cv2.CC_STAT_WIDTH], stt[i, cv2.CC_STAT_HEIGHT])
+        y0, y1, x0, x1 = max(0, y - 4), min(tint.shape[0], y + h + 4), max(0, x - 4), min(tint.shape[1], x + w + 4)
+        c = labc[y0:y1, x0:x1] == i
+        if float((c & env[y0:y1, x0:x1]).sum()) < 0.8 * stt[i, cv2.CC_STAT_AREA]:
+            continue        # tint in the gaps BETWEEN strokes is not noise inside one
+        if (c & (below | through | car_s)[y0:y1, x0:x1]).any():
+            continue        # nor is anything on the car
+        rg = _dil(c, 2) & ~c
+        if float((rg & (gate[y0:y1, x0:x1] | near_wall[y0:y1, x0:x1])).sum()) >= 0.8 * max(1, int(rg.sum())):
+            gate[y0:y1, x0:x1] |= c
+    other = tint & ~gate
+
+    # A body beyond the design that is largely sign-COLOURED is a car the colour
+    # of the sign (a red pickup under a red "Encar"). Keep well clear of it.
+    twin = np.zeros(tint.shape, bool)
+    nb, labb, stb, _ = cv2.connectedComponentsWithStats(bodies.astype(np.uint8), connectivity=8)
+    for i in range(1, nb):
+        if stb[i, cv2.CC_STAT_AREA] >= 40:
+            c = labb == i
+            if float(col[c].mean()) >= 0.30:
+                twin |= c
+
+    # Shape, pixel by pixel: a letter's ink stops at the letter's edge. Under
+    # the design a red roof passes every other test a red letter passes — right
+    # colour, right place, because "the right place" is wherever the hidden
+    # strokes happen to lie — but the roof runs on past the stroke, and the wall
+    # beside a real letter is bare. See _wm_slab.
+    d_parts = [cv2.distanceTransform((P == 0).astype(np.uint8), cv2.DIST_L2, 3) for P in parts]
+    clear = np.ones(tint.shape, bool)
+    band = np.zeros(tint.shape, bool)
+    for dpart, (lo, hi) in zip(d_parts, WM_FILL_MOAT_PX):
+        clear &= dpart > lo
+        band |= dpart <= hi
+    moat = clear & band
+    moat_t = cv2.blur(tint.astype(np.float32), (3, 3)) > 0.5
+    if thin is not None:
+        moat_t |= thin > 0.5            # an antenna is one pixel wide and never fills a 3x3
+    if _WM_DBG is not None:
+        _WM_DBG.update(gate_isl=gate.copy(), body=body.copy())
+    slab = gate & _dil(_wm_slab(moat, moat & moat_t), 2)
+    gate &= ~slab
+    if _WM_DBG is not None:
+        _WM_DBG.update(slab=slab.copy())
+
+    # place + company, piece by piece
+    nn, labc, stt, _ = cv2.connectedComponentsWithStats(gate.astype(np.uint8), connectivity=8)
+    sign = np.zeros(tint.shape, bool)           # on the wall, touching nothing: wall fill
+    fused = np.zeros(tint.shape, bool)          # sign, but run together with other tint: LaMa
+    not_sign = np.zeros(tint.shape, bool)       # sign-coloured, wrong shape: nobody's
+    tight = _dil(parts[-1] > 0, 2)
+    script = np.zeros(tint.shape, bool)
+    if len(parts) > 1:
+        # The script is drawn by hand and photographed at an angle; its real
+        # underline runs thicker and longer than the template's. Held to the
+        # 2px the bold letters are held to, the underline failed on its own
+        # sign (2 photos) and took "st" down with it on a third.
+        tight |= _dil(parts[0] > 0, WM_SCRIPT_TIGHT_PX)
+        script = _dil(parts[0] > 0, reach_px) & ~_dil(parts[-1] > 0, WM_REG_ENVELOPE_PX + 2)
+    tight_f = tight.astype(np.float32)
+    slide = max(3, int(round(WM_FILL_SLIDE_FRAC * reg["w"])))
+    for i in range(1, nn):
+        if stt[i, cv2.CC_STAT_AREA] < WM_REG_MIN_SPECK_PX:
+            continue
+        x, y, w, h = (stt[i, cv2.CC_STAT_LEFT], stt[i, cv2.CC_STAT_TOP],
+                      stt[i, cv2.CC_STAT_WIDTH], stt[i, cv2.CC_STAT_HEIGHT])
+        y0, y1, x0, x1 = max(0, y - 7), min(tint.shape[0], y + h + 7), max(0, x - 7), min(tint.shape[1], x + w + 7)
+        c = labc[y0:y1, x0:x1] == i
+        ct = c & tint[y0:y1, x0:x1]
+        nt = int(ct.sum())
+        if nt < WM_REG_MIN_SPECK_PX // 2:
+            continue
+        shell = _dil(c, 5) & ~_dil(c, 2)
+        n = int(shell.sum())
+        if n < 10:
+            continue
+        inside = float((ct & env[y0:y1, x0:x1]).sum()) / nt
+        sh_other = float((shell & other[y0:y1, x0:x1]).sum()) / n
+        sh_ok = float((shell & (wall_like[y0:y1, x0:x1] | gate[y0:y1, x0:x1])).sum()) / n
+        ground = shell & ~gate[y0:y1, x0:x1]           # neighbouring letters are not ground
+        sh_wall = float((ground & wall_like[y0:y1, x0:x1] & ~tint[y0:y1, x0:x1]).sum()) / max(1, int(ground.sum()))
+        on_strokes = float((ct & tight[y0:y1, x0:x1]).sum()) / nt
+        if on_strokes < WM_FILL_ON_STROKES:
+            on_strokes = max(on_strokes, _wm_best_overlap(ct, tight_f, y0, x0, slide) / nt)
+        is_sign = inside >= WM_FILL_INSIDE and on_strokes >= WM_FILL_ON_STROKES_LAMA
+        in_script = float((ct & script[y0:y1, x0:x1]).sum()) > 0.5 * nt
+        if is_sign and not in_script and (_dil(c, 1) & slab[y0:y1, x0:x1]).any():
+            # Cut from a slab, and thinner than any stroke: the slab's own rim,
+            # which the walk in _wm_slab cannot see (out there the moat really
+            # is bare on one side). A letter standing on a roof is stroke-wide.
+            if float(cv2.distanceTransform(c.astype(np.uint8), cv2.DIST_L2, 3).max()) < 0.3 * stroke:
+                is_sign = False
+        clean = (is_sign and on_strokes >= WM_FILL_ON_STROKES
+                 and sh_wall >= WM_FILL_WALL_CONTACT)
+        if _WM_PIECE_LOG is not None:
+            _WM_PIECE_LOG.append({"area": nt, "inside": inside, "on2": on_strokes, "sh_other": sh_other,
+                                  "sh_ok": sh_ok, "sh_wall": sh_wall, "clean": bool(clean), "sign": bool(is_sign),
+                                  "at": (int(x + w // 2), int(y + h // 2))})
+        (sign if clean else fused if is_sign else not_sign)[y0:y1, x0:x1] |= c
+
+    # Stand off from anything with substance. A sliver of off-colour tint — the
+    # dark-red line JPEG leaves where a red letter meets a black roof — is not
+    # filled itself, but is no reason to leave the letter beside it standing.
+    not_sign |= slab
+    solid = _dil(body, WM_FILL_GUARD_PX) | _dil(fused | not_sign, WM_FILL_GUARD_PX)
+    keep_out = solid | other | through | car_s | _dil(twin, WM_FILL_GUARD_PX + 2)
+    halo_ok = np.abs(L8 - wall_l) < WM_FILL_HALO_TOL
+    # the strokes, their soft rim, and any faint dash of the same sign lying on the wall beside them
+    fill = (_dil(sign, WM_FILL_HALO_PX) & (halo_ok | sign)) | (
+        _dil(sign, int(round(stroke))) & halo_ok & (lik > wall_lik + 0.10))
+    fill &= ~keep_out & ~below
+    if reg["tint"] == "bright":
+        # The dark hairline JPEG draws round a bright letter outlives the letter
+        # and leaves its outline on the wall. Thin and dark is the test — a black
+        # roof beside the letter is dark but not thin, and is not touched.
+        hair = (cv2.morphologyEx(L8, cv2.MORPH_CLOSE, _ell(2)) - L8) > 6.0
+        fill |= _dil(sign, WM_FILL_HALO_PX + 1) & hair & ~solid & ~below & ~car_s
+    # Debris: specks of the sign's tint lying on the wall beside a letter that
+    # is coming off — the frayed edge of the script, a flake the colour test
+    # dropped. Small, and ringed by wall or by what is already being filled; a
+    # speck that leans on the car is not debris.
+    zone = _dil(sign, int(round(stroke)) + 2)
+    cand = (faint & ~fill & ~below & ~through & ~car_s & ~_dil(body, 1) & ~fused & ~not_sign & ~twin).astype(np.uint8)
+    nd, labd, std_, _ = cv2.connectedComponentsWithStats(cand, connectivity=8)
+    for i in np.unique(labd[zone & (cand > 0)]):
+        if i == 0 or std_[i, cv2.CC_STAT_AREA] > big:
+            continue
+        x, y, w, h = (std_[i, cv2.CC_STAT_LEFT], std_[i, cv2.CC_STAT_TOP],
+                      std_[i, cv2.CC_STAT_WIDTH], std_[i, cv2.CC_STAT_HEIGHT])
+        y0, y1, x0, x1 = max(0, y - 3), min(tint.shape[0], y + h + 3), max(0, x - 3), min(tint.shape[1], x + w + 3)
+        c = labd[y0:y1, x0:x1] == i
+        if (c & ~zone[y0:y1, x0:x1]).any():
+            continue
+        rg = _dil(c, 2) & ~c
+        if float((rg & (wall_like[y0:y1, x0:x1] | fill[y0:y1, x0:x1])).sum()) >= 0.8 * max(1, int(rg.sum())):
+            fill[y0:y1, x0:x1] |= c
+    # How much of the sign that is showing this takes off. What is left standing
+    # is tint that stays confined to the design and stands on the wall: a letter
+    # the tests above would not vouch for. Tint that runs on out of the design
+    # is the car — the roof under the hidden strokes is "ink where the design
+    # says ink is" too, and counting it declined every photo with a pale roof.
+    took = int((tint & tight & fill).sum())
+    left = np.zeros(tint.shape, bool)
+    # (beside the car in the script's zone only what has the sign's own tint
+    # counts: a rail kept out of the fill there is not "sign left")
+    showing = np.where(car_s, reg["lik"] > WM_REG_VISIBLE, tint) & ~fill & ~through & ~below
+    nl, labl, stl, _ = cv2.connectedComponentsWithStats(showing.astype(np.uint8), connectivity=8)
+    for i in np.unique(labl[reach & showing]):
+        if i == 0 or stl[i, cv2.CC_STAT_AREA] < WM_REG_MIN_SPECK_PX:
+            continue
+        x, y, w, h = (stl[i, cv2.CC_STAT_LEFT], stl[i, cv2.CC_STAT_TOP],
+                      stl[i, cv2.CC_STAT_WIDTH], stl[i, cv2.CC_STAT_HEIGHT])
+        y0, y1, x0, x1 = max(0, y - 4), min(tint.shape[0], y + h + 4), max(0, x - 4), min(tint.shape[1], x + w + 4)
+        c = labl[y0:y1, x0:x1] == i
+        if float((c & reach[y0:y1, x0:x1]).sum()) < 0.9 * stl[i, cv2.CC_STAT_AREA]:
+            continue
+        rg = _dil(c, 3) & ~c
+        if float((rg & (wall_like[y0:y1, x0:x1] | fill[y0:y1, x0:x1])).sum()) >= 0.5 * max(1, int(rg.sum())):
+            left[y0:y1, x0:x1] |= c
+    # ...and the sign that shows through a gap in the car, which is left where
+    # it is on purpose and is no less visible for that.
+    gap_ink = _dil(seen_through, 2) & below & tint & ~fill & ~through
+    if int(gap_ink.sum()) >= WM_REG_MIN_SPECK_PX:
+        left |= gap_ink
+    # ...and a letter the car line was drawn above by mistake. The line is an
+    # estimate; a piece of tint under it that keeps to the design and has bare
+    # wall most of the way round is a letter standing on the wall, and a photo
+    # that goes out with an "E" left on it was not cleaned, whatever the line said.
+    under = (tint & below & tight & ~fill & ~through).astype(np.uint8)
+    nu, labu, stu, _ = cv2.connectedComponentsWithStats(under, connectivity=8)
+    for i in range(1, nu):
+        x, y, w, h = (stu[i, cv2.CC_STAT_LEFT], stu[i, cv2.CC_STAT_TOP],
+                      stu[i, cv2.CC_STAT_WIDTH], stu[i, cv2.CC_STAT_HEIGHT])
+        if stu[i, cv2.CC_STAT_AREA] < 0.6 * stroke * stroke or h < 1.2 * stroke:
+            continue        # a strip of roof where a hidden stroke would be, not a letter
+        y0, y1, x0, x1 = max(0, y - 4), min(tint.shape[0], y + h + 4), max(0, x - 4), min(tint.shape[1], x + w + 4)
+        c = labu[y0:y1, x0:x1] == i
+        rg = _dil(c, 3) & ~c
+        if float((rg & (wall_like[y0:y1, x0:x1] | fill[y0:y1, x0:x1])).sum()) >= WM_LEFT_UNDER_WALL * max(1, int(rg.sum())):
+            left[y0:y1, x0:x1] |= c
+    coverage = took / max(1.0, float(took + int(left.sum())))
+    known = wall_like & ~_dil(fill, 3) & (soft < 0.08) & ~_dil(other | fused | not_sign, 2)
+    return fill, known, {"wall_like": wall_like, "keep_out": keep_out, "solid": solid, "sign": sign,
+                         "soft": soft, "stroke": stroke, "fused": fused, "not_sign": not_sign, "other": other,
+                         "coverage": coverage, "left": left, "below": below, "lik": lik}
+
+
+def _wm_smooth_from(img, known, sigmas=(2, 4, 8, 16, 32, 64)):
+    """Every pixel as a smooth blend of the KNOWN pixels only (normalised
+    convolution, coarse to fine): tight where known pixels are close, falling
+    back to wider and wider averages inside a hole."""
+    v = img.astype(np.float32) * known[..., None].astype(np.float32)
+    wk = known.astype(np.float32)
+    res = None
+    for sg in sorted(sigmas, reverse=True):
+        num, den = cv2.GaussianBlur(v, (0, 0), sg), cv2.GaussianBlur(wk, (0, 0), sg)
+        est = num / np.maximum(den, 1e-6)[..., None]
+        if res is None:
+            res = est
+        else:
+            a = np.clip(den / 0.35, 0, 1)[..., None]
+            res = a * est + (1 - a) * res
+    return res
+
+
+def _wm_wall_fill(img, reg):
+    """Replace the clean, visible part of the sign with wall.
+
+    Returns (image, mask of what was replaced, rest). `rest` is None when the
+    scene could not be read (the caller falls back to the plain registered
+    mask), else {"fused", "not_sign"} as full-image masks: sign the fill would
+    not vouch for, and sign-coloured matter that is not sign."""
+    H, W = img.shape[:2]
+    ox, oy = reg["origin"]
+    h, w = reg["lik"].shape[:2]
+    crop = img[oy:oy + h, ox:ox + w]
+    empty = np.zeros((H, W), np.uint8)
+    sp = _wm_sign_pixels(reg, crop)
+    if sp is None:
+        return img, empty, None
+    fill, known, ctx = sp
+
+    def full(m):
+        f = np.zeros((H, W), np.uint8)
+        f[oy:oy + h, ox:ox + w] = m.astype(np.uint8) * 255
+        return f
+
+    rest = {"fused": full(ctx["fused"]), "not_sign": full(ctx["not_sign"]),
+            "coverage": ctx["coverage"] if fill.any() else 0.0}
+    if not fill.any() or int(known.sum()) < 200:
+        return img, empty, rest
+    est = _wm_smooth_from(crop, known)
+    # The interpolation can only be as good as "known", and a car as dark as a
+    # dark wall gets into it. The wall right beside the sign bounds the answer.
+    near = known & _dil(fill, int(round(2 * ctx["stroke"])))
+    if int(near.sum()) >= 100:
+        px = crop[near].astype(np.float32)
+        med = np.median(px, axis=0)
+        lim = np.maximum(6.0, 3.0 * 1.4826 * np.median(np.abs(px - med), axis=0))
+        est = np.clip(est, med - lim, med + lim)
+    # Grain: a perfectly smooth patch reads as a patch. Match the wall's own
+    # high-frequency residual. Seeded from the pixels, so the same photo always
+    # gives the same bytes — the service caches by URL and must stay idempotent.
+    g = cv2.cvtColor(crop, cv2.COLOR_BGR2GRAY).astype(np.float32)
+    resid = (g - cv2.GaussianBlur(g, (0, 0), 2.0))[known]
+    sig = float(1.4826 * np.median(np.abs(resid - np.median(resid)))) if resid.size > 100 else 0.0
+    rng = np.random.default_rng(zlib.crc32(np.ascontiguousarray(crop).tobytes()) & 0xFFFFFFFF)
+    grain = cv2.GaussianBlur(rng.normal(0, 1, (h, w)).astype(np.float32), (0, 0), 0.7)
+    grain *= 0.8 * sig / max(1e-6, float(grain.std()))
+    feather = cv2.GaussianBlur(fill.astype(np.float32), (0, 0), 1.0) * (ctx["wall_like"] & ~ctx["keep_out"])
+    alpha = np.where(fill, 1.0, feather)[..., None]
+    outc = np.clip(alpha * (est + grain[..., None]) + (1 - alpha) * crop.astype(np.float32), 0, 255).astype(np.uint8)
+
+    if reg["tint"] == "chroma":
+        # JPEG stores colour at half resolution, so a stroke's red reaches a few
+        # pixels past its edge — onto the wall and onto the roofline it touches.
+        # Out there, repair the COLOUR only. Lightness, and with it every edge
+        # of the car, is left exactly as it was.
+        band = _dil(ctx["sign"], WM_FILL_CHROMA_BAND_PX) & ~fill & (ctx["soft"] > 0.05) & ~ctx["solid"]
+        # Below the car line a faint fringe is colour that bled off a letter and
+        # is repaired; strong tint is paint the colour of the sign and is not.
+        band &= ~(ctx["below"] & (ctx["lik"] > 0.6))
+        if band.any():
+            lab = cv2.cvtColor(outc, cv2.COLOR_BGR2LAB).astype(np.float32)
+            est_ab = cv2.cvtColor(np.clip(est, 0, 255).astype(np.uint8), cv2.COLOR_BGR2LAB).astype(np.float32)[:, :, 1:]
+            wl = ctx["wall_like"]
+            src = (~wl) & (ctx["soft"] < 0.05) & ~fill          # untinted car, to borrow its colour from
+            num = cv2.GaussianBlur(lab[:, :, 1:] * src[..., None].astype(np.float32), (0, 0), 3)
+            den = cv2.GaussianBlur(src.astype(np.float32), (0, 0), 3)
+            on_wall, on_car = band & wl, band & ~wl & (den > 0.08)
+            lab[:, :, 1:][on_wall] = est_ab[on_wall]
+            lab[:, :, 1:][on_car] = (num / np.maximum(den, 1e-6)[..., None])[on_car]
+            # Write back the repaired pixels ONLY. Lab is not a lossless round
+            # trip for saturated colours, and converting the whole crop nudged
+            # every pixel of a red car by a level or two.
+            fixed = on_wall | on_car
+            outc[fixed] = cv2.cvtColor(np.clip(lab, 0, 255).astype(np.uint8), cv2.COLOR_LAB2BGR)[fixed]
+
+    out = img.copy()
+    out[oy:oy + h, ox:ox + w] = outc
+    return out, full(fill), rest
+
+
+def remove_wordmark(img, reg):
+    """Take an accepted wordmark off the photo as far as that can be done
+    without a model, and say what is left for LaMa.
+
+    Returns (image, lama_mask, filled_mask). `filled_mask` is what the wall fill
+    replaced. `lama_mask` covers the letters it would not vouch for — the ones
+    run together with car of their own colour — or is empty, which on a light
+    wall is the usual case."""
+    out, filled, rest = _wm_wall_fill(img, reg)
+    none = np.zeros(img.shape[:2], np.uint8)
+    reg["coverage"] = rest["coverage"] if rest else 0.0
+    if rest is None or reg["coverage"] < WM_FILL_MIN_COVERAGE:
+        return img, none, none          # cannot read the scene, or cannot finish the job
+    if not WM_FILL_LAMA_FUSED:
+        return out, none, filled
+    lama = cv2.dilate(rest["fused"], _ell(WM_FILL_LAMA_GROW_PX))
+    lama[cv2.dilate(rest["not_sign"], _ell(1)) > 0] = 0       # a lamp under the sign stays a lamp
+    lama[filled > 0] = 0
+    # A sliver left over between a filled stroke and its neighbour is not worth
+    # waking the model for, and gives it nothing but an excuse to draw.
+    body = cv2.morphologyEx(lama, cv2.MORPH_OPEN, _ell(1))
+    nn, labc, stt, _ = cv2.connectedComponentsWithStats(body, connectivity=8)
+    keep = np.zeros(body.shape, np.uint8)
+    for i in range(1, nn):
+        if stt[i, cv2.CC_STAT_AREA] >= WM_FILL_MIN_REST_PX:
+            keep[labc == i] = 255
+    lama = cv2.bitwise_and(lama, cv2.dilate(keep, _ell(2)))
+    return out, lama, filled
+
+
 def _watermark_stroke_mask(reg_gray):
     """Which pixels of the watermark-box crop to inpaint. Components are found
     ONCE across the whole crop (preserving true connectivity — see note above),
@@ -465,48 +2022,41 @@ def _watermark_stroke_mask(reg_gray):
     return keepm
 
 
-def build_mask(img, red, wm_box, plate_box, full_plate=False):
-    """Pixels to inpaint.
-
-    Watermark: ALWAYS targeted to the red/orange stroke pixels only (never the whole
-    box) — the watermark box can overlap the top of the car, so a full-box fill would
-    erase the roof. Masking only the coloured strokes removes the text safely.
-
-    Plate: full_plate=True (clean-only mode) removes the ENTIRE plate box → a clean
-    bumper. Otherwise only the white text is removed (so a pasted logo covers the rest).
-    The plate box is size/shape-guarded upstream, so a full fill can't eat the car."""
+def _legacy_wordmark_mask(img, wm_box):
+    """The pre-registration stroke heuristic. Only reachable if the design asset
+    (assets/wm_glyph_mask.png) is missing from the build."""
     H, W = img.shape[:2]
-    mask = np.zeros((H, W), np.uint8)
-    if wm_box:
-        x0, y0, x1, y1 = wm_box
-        # Polarity-agnostic: mask pixels that differ from the local background (the
-        # watermark strokes, red OR white). Keep text-sized STROKES so both "Trust"
-        # (script) and "Encar" (bold) are removed.
-        reg = cv2.cvtColor(img[y0:y1, x0:x1], cv2.COLOR_BGR2GRAY)
-        keepm = _watermark_stroke_mask(reg)
-        if _wm_removal_is_partial(reg, keepm):
-            # Decline rather than half-erase. The plate below is unaffected and
-            # still gets removed — that path is reliable.
-            keepm = np.zeros_like(keepm)
-        # Merge the kept strokes into a contiguous patch so LaMa fills cleanly (a
-        # stroke-thin mask leaves coloured residue on smooth walls). Gentle kernels —
-        # the car was already dropped above, so this can't grow onto the vehicle.
-        keepm = cv2.morphologyEx(keepm, cv2.MORPH_CLOSE, cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (9, 9)))
-        keepm = cv2.dilate(keepm, cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (9, 9)), iterations=1)
-        mask[y0:y1, x0:x1] = cv2.bitwise_or(mask[y0:y1, x0:x1], keepm)
-    if plate_box:
-        px, py, pw, ph = plate_box
-        pm = np.zeros((H, W), np.uint8)
-        if full_plate:
-            pm[py:py + ph, px:px + pw] = 255
-        else:
-            rs = cv2.cvtColor(img[py:py + ph, px:px + pw], cv2.COLOR_BGR2HSV)
-            white = ((rs[:, :, 1] < 80) & (rs[:, :, 2] > 140)).astype(np.uint8) * 255
-            pm[py:py + ph, px:px + pw] = white
-        # The plate box is size/shape-guarded upstream, so it can dilate freely.
-        pm = cv2.dilate(pm, cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (5, 5)), iterations=3)
-        mask = cv2.bitwise_or(mask, pm)
-    return mask
+    x0, y0, x1, y1 = wm_box
+    reg_gray = cv2.cvtColor(img[y0:y1, x0:x1], cv2.COLOR_BGR2GRAY)
+    keepm = _watermark_stroke_mask(reg_gray)
+    if _wm_removal_is_partial(reg_gray, keepm):
+        keepm = np.zeros_like(keepm)
+    keepm = cv2.morphologyEx(keepm, cv2.MORPH_CLOSE, cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (9, 9)))
+    keepm = cv2.dilate(keepm, cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (9, 9)), iterations=1)
+    full = np.zeros((H, W), np.uint8)
+    full[y0:y1, x0:x1] = keepm
+    return full
+
+
+def plate_mask(img, plate_box, full_plate=False):
+    """Pixels of the placeholder plate to inpaint.
+
+    full_plate=True (clean-only mode) removes the ENTIRE plate box, for a clean
+    bumper. Otherwise only the white text is removed (so a pasted logo covers the
+    rest). The plate box is size/shape-guarded upstream, so a full fill can't eat
+    the car — and it can dilate freely."""
+    H, W = img.shape[:2]
+    pm = np.zeros((H, W), np.uint8)
+    if not plate_box:
+        return pm
+    px, py, pw, ph = plate_box
+    if full_plate:
+        pm[py:py + ph, px:px + pw] = 255
+    else:
+        rs = cv2.cvtColor(img[py:py + ph, px:px + pw], cv2.COLOR_BGR2HSV)
+        white = ((rs[:, :, 1] < 80) & (rs[:, :, 2] > 140)).astype(np.uint8) * 255
+        pm[py:py + ph, px:px + pw] = white
+    return cv2.dilate(pm, cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (5, 5)), iterations=3)
 
 
 # --------------------------------------------------------------------------
@@ -569,27 +2119,67 @@ def despeckle(out, mask):
 def rebrand(img, logo, method="lama", paste_logo=True):
     """Return (result_bgr, info). Removes Encar marks; optionally pastes our logo.
 
-    paste_logo=True  → rebrand: inpaint out the marks and stamp our logo (default).
-    paste_logo=False → clean only: inpaint out the marks, leave the area bare
-                       (use for neutral/white-label catalogs).
+    paste_logo=True  -> rebrand: inpaint out the marks and stamp our logo (default).
+    paste_logo=False -> clean only: inpaint out the marks, leave the area bare
+                        (use for neutral/white-label catalogs).
+
+    info["watermark"] means REMOVED, not detected. It used to mean detected, and
+    a caller counting it — or counting "did I get a new URL back" — was told 28
+    of 28 photos were cleaned on a run where the wordmark survived on most of
+    them. "watermark_detected" says a wordmark was seen, whatever became of it.
     """
     red = _red_mask(img)
     wm_box = detect_watermark_box(img, red)
     plate_box = detect_plate_box(img, red)
-    info = {"watermark": bool(wm_box), "plate": bool(plate_box), "method": method, "logo": bool(paste_logo)}
+    info = {"watermark": False, "watermark_detected": bool(wm_box), "plate": bool(plate_box),
+            "method": method, "logo": bool(paste_logo), "changed": False}
 
-    if not wm_box and not plate_box:
-        return img, info  # nothing detected; return unchanged
+    work = img
+    H, W = img.shape[:2]
+    wm_mask = np.zeros((H, W), np.uint8)
+    wm_rect = wm_box
+    if _wm_glyph() is not False:
+        # With no detection this still looks where the sign hangs (WM_REG_SCAN);
+        # a detection that does not match the design is left alone — it is either
+        # not the wordmark (dealer signage) or a variant this cannot place, and
+        # guessing at either is how clean photos got smudged.
+        reg = register_wordmark(img, wm_box)
+        if reg is not None:
+            info["wm_score"] = round(reg["score"], 3)
+            info["wm_mscore"] = round(reg["mscore"], 3)
+            info["wm_visible"] = round(reg["visible"], 3)
+            info["wm_tint"] = reg["tint"]
+        if wordmark_accepted(reg):
+            info["watermark_detected"] = True
+            wm_rect = wm_box or (reg["x"], reg["y"], reg["x"] + reg["w"], reg["y"] + reg["h"])
+            if method == "opencv":
+                wm_mask = _wm_registered_mask(img.shape, reg)       # no model: one mask, one pass
+                info["watermark"] = bool(wm_mask.any())
+            else:
+                work, wm_mask, filled = remove_wordmark(img, reg)
+                info["wm_coverage"] = round(reg.get("coverage", 0.0), 3)
+                info["watermark"] = bool(filled.any() or wm_mask.any())
+                info["wm_filled_px"] = int((filled > 0).sum())
+                info["wm_inpainted_px"] = int((wm_mask > 0).sum())
+    elif wm_box:
+        wm_mask = _legacy_wordmark_mask(img, wm_box)
+        info["watermark"] = bool(wm_mask.any())
 
-    mask = build_mask(img, red, wm_box, plate_box, full_plate=not paste_logo)
-    out = inpaint(img, mask, method=method)
-    out = despeckle(out, mask)
+    pmask = plate_mask(img, plate_box, full_plate=not paste_logo)
+    mask = cv2.bitwise_or(wm_mask, pmask)
+    if not info["watermark"] and not mask.any():
+        return img, info  # nothing found, or nothing we are prepared to touch
+    info["changed"] = True
+    out = work
+    if mask.any():
+        out = inpaint(work, mask, method=method)
+        out = despeckle(out, mask)
 
     if paste_logo:
         if plate_box:
             px, py, pw, ph = plate_box
             paste(out, logo, px + pw / 2, py + ph / 2, pw * 0.82)
-        if wm_box:
-            x0, y0, x1, y1 = wm_box
+        if wm_rect and info["watermark"]:
+            x0, y0, x1, y1 = wm_rect
             paste(out, dark_variant(logo), (x0 + x1) / 2, (y0 + y1) / 2, (x1 - x0) * 1.05)
     return out, info

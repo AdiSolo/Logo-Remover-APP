@@ -53,7 +53,11 @@ LOGO = core.load_logo()
 
 # Bump when the cleaning algorithm changes so hosted-output cache keys refresh
 # (otherwise an improved result would collide with the old cached image).
-ALGO_VERSION = os.environ.get("REBRAND_ALGO_VERSION", "17")  # v17: decline a watermark removal that would only be partial, rather than shipping a half-erased wordmark
+# v18: the wordmark is a sign on the wall behind the car. Place the known design
+# on the photo, repaint the part of it that is showing as plain wall (no model
+# draws anything for it; LaMa is for the plate), stop at the car's outline, and
+# take off nothing at all when the job could only be done in part.
+ALGO_VERSION = os.environ.get("REBRAND_ALGO_VERSION", "18")
 
 # Optional API-key auth: set REBRAND_API_KEY in the environment to require it.
 API_KEY = os.environ.get("REBRAND_API_KEY")
@@ -93,7 +97,10 @@ def _fetch(url: str) -> bytes:
 
 @app.get("/health")
 def health():
-    return {"status": "ok", "methods": ["opencv", "lama"], "default": "lama", "hosting": storage.is_configured()}
+    # algo_version is here so a deploy can be confirmed without a key: the app
+    # will not start a bulk clean against a service still running the old masks.
+    return {"status": "ok", "methods": ["opencv", "lama"], "default": "lama", "hosting": storage.is_configured(),
+            "algo_version": ALGO_VERSION}
 
 
 @app.post("/rebrand")
@@ -139,11 +146,32 @@ async def rebrand_endpoint(
     media = "image/png" if format == "png" else "image/jpeg"
 
     if output == "url":
+        if not info.get("changed"):
+            # Nothing was removed, so there is nothing to host. Hand the caller's
+            # own URL back: it then sees "unchanged" for what it is, and the photo
+            # stays where a later, better pass will still find it. Hosting an
+            # identical copy is what made every photo look cleaned.
+            return JSONResponse({
+                "url": url,
+                "cached": False,
+                "changed": False,
+                "watermark": False,
+                "watermark_detected": info.get("watermark_detected", False),
+                "wm_score": info.get("wm_score"),
+                "wm_mscore": info.get("wm_mscore"),
+                "plate": False,
+                "logo": False,
+                "method": info["method"],
+            })
         public = storage.upload(key, buf.tobytes(), media)
         return JSONResponse({
             "url": public,
             "cached": False,
+            "changed": True,
             "watermark": info["watermark"],
+            "watermark_detected": info.get("watermark_detected", False),
+            "wm_score": info.get("wm_score"),
+            "wm_mscore": info.get("wm_mscore"),
             "plate": info["plate"],
             "logo": info["logo"],
             "method": info["method"],
@@ -166,9 +194,32 @@ async def detect_endpoint(file: UploadFile = File(None), url: str = Form(None)):
         raise HTTPException(status_code=400, detail="provide a 'file' upload or a 'url'")
     img = _decode(data)
     red = core._red_mask(img)
+    wm_box = core.detect_watermark_box(img, red)
+    # The detector saying "a wordmark is here" and the service being willing to
+    # remove it are two different decisions, and only the second one changes a
+    # photo. Report both, with the score, so "why was this one left alone" can be
+    # answered from production instead of guessed at.
+    wordmark = None
+    # No box is not the end of it: the registration also looks where the sign
+    # usually hangs, which is how the signs the detector misses get found.
+    reg = core.register_wordmark(img, wm_box)
+    if reg is not None:
+        wordmark = {
+            "found_by": "detector" if wm_box else "scan",
+            "score": round(reg["score"], 3),
+            "mscore": round(reg["mscore"], 3),
+            "visible": round(reg["visible"], 3),
+            "would_remove": core.wordmark_accepted(reg),
+            "accept_if": (f"score >= {core.WM_REG_MIN_SCORE} or (mscore >= {core.WM_REG_MIN_MSCORE} and "
+                          f"visible >= {core.WM_REG_MIN_VISIBLE} and score >= {core.WM_REG_SCORE_FLOOR})"),
+            "tint": reg["tint"],
+            "box": [reg["x"], reg["y"], reg["x"] + reg["w"], reg["y"] + reg["h"]],
+        }
     return JSONResponse({
         "size": {"w": img.shape[1], "h": img.shape[0]},
-        "watermark_box": core.detect_watermark_box(img, red),
+        "algo_version": ALGO_VERSION,
+        "watermark_box": wm_box,
+        "wordmark": wordmark,
         "plate_box": core.detect_plate_box(img, red),
     })
 
