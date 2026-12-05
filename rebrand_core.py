@@ -364,26 +364,55 @@ def detect_watermark_box(img, red):
     return box
 
 
+# The red Encar PLACEHOLDER plate, and nothing else that is red. "The largest
+# plate-shaped red blob in the lower half" is also a tail-light: of 119 hits on
+# 280 photos 22 were not the placeholder — 13 tail-lights, a reflector, a bag, a
+# kerb, a steering-wheel button — and each was handed to LaMa and smeared. What
+# the placeholder has and they do not, measured on the 97 that were real:
+PLATE_MIN_W_FRAC = 0.06         # of the photo's width (real: 0.066 and up)
+PLATE_TOP_CLEAR_PX = 8          # a blob cut by the top of the search area continues above it:
+                                # that is a lamp or a body panel (15 of the 22; real ones start 67px lower or more)
+PLATE_MIN_RED = 0.50            # a solid rectangle (real: 0.55 and up; lamps are outlines round a dark lens)
+PLATE_WHITE = (0.012, 0.20)     # ...with white lettering on it (real: 0.017-0.136 of the box)
+PLATE_WHITE_CX = (0.35, 0.70)   # ...centred (real: 0.43-0.63 across, 0.17-0.54 down)
+PLATE_WHITE_CY = (0.10, 0.62)
+
+
 def detect_plate_box(img, red):
-    """Largest PLATE-SHAPED red blob in the lower half — the dealer plate.
+    """The red Encar placeholder plate in the lower half, or None. Blobs are
+    tried largest first, so a tail-light bigger than the plate does not hide it.
     Size/aspect constrained so a red car panel is never mistaken for a plate
     (otherwise inpainting would carve into the vehicle)."""
     H, W = img.shape[:2]
+    top = int(H * 0.45)
     low = red.copy()
-    low[:int(H * 0.45), :] = 0
+    low[:top, :] = 0
     n, _, st, _ = cv2.connectedComponentsWithStats(low)
-    if n <= 1:
-        return None
-    i = 1 + int(np.argmax(st[1:, cv2.CC_STAT_AREA]))
-    if st[i, cv2.CC_STAT_AREA] < 500:
-        return None
-    x, y, w, h = (int(st[i, cv2.CC_STAT_LEFT]), int(st[i, cv2.CC_STAT_TOP]),
-                  int(st[i, cv2.CC_STAT_WIDTH]), int(st[i, cv2.CC_STAT_HEIGHT]))
-    # A plate is small and wide. Reject car-panel-sized/shaped blobs so we never
-    # inpaint into the vehicle (e.g. a red-bodied car fills the lower half).
-    if not (0.03 * W <= w <= 0.28 * W and 0.02 * H <= h <= 0.12 * H and 1.3 <= w / max(h, 1) <= 6.0):
-        return None
-    return (x, y, w, h)
+    hsv = None
+    for i in sorted(range(1, n), key=lambda j: -int(st[j, cv2.CC_STAT_AREA]))[:6]:
+        if st[i, cv2.CC_STAT_AREA] < 500:
+            break
+        x, y, w, h = (int(st[i, cv2.CC_STAT_LEFT]), int(st[i, cv2.CC_STAT_TOP]),
+                      int(st[i, cv2.CC_STAT_WIDTH]), int(st[i, cv2.CC_STAT_HEIGHT]))
+        # A plate is small and wide. Reject car-panel-sized/shaped blobs so we never
+        # inpaint into the vehicle (e.g. a red-bodied car fills the lower half).
+        if not (PLATE_MIN_W_FRAC * W <= w <= 0.28 * W and 0.02 * H <= h <= 0.12 * H and 1.3 <= w / max(h, 1) <= 6.0):
+            continue
+        if y - top < PLATE_TOP_CLEAR_PX:
+            continue
+        if float((red[y:y + h, x:x + w] > 0).mean()) < PLATE_MIN_RED:
+            continue
+        if hsv is None:
+            hsv = cv2.cvtColor(img, cv2.COLOR_BGR2HSV)
+        white = (hsv[y:y + h, x:x + w, 2] > 170) & (hsv[y:y + h, x:x + w, 1] < 70)
+        if not (PLATE_WHITE[0] <= float(white.mean()) <= PLATE_WHITE[1]):
+            continue
+        ys, xs = np.where(white)
+        if not (PLATE_WHITE_CX[0] <= float(xs.mean()) / w <= PLATE_WHITE_CX[1]
+                and PLATE_WHITE_CY[0] <= float(ys.mean()) / h <= PLATE_WHITE_CY[1]):
+            continue
+        return (x, y, w, h)
+    return None
 
 
 # Fraction of the watermark box (from the top) treated as "text territory" — the
@@ -628,6 +657,24 @@ def _wm_likelihood_maps(reg_bgr, img_w=1160):
     return {"chroma": np.clip(warm / 22.0, 0, 1), "bright": np.clip(bright / 35.0, 0, 1)}, L
 
 
+# A window of the map with nothing in it has no correlation with anything: the
+# normalised score there is 0/0. OpenCV settles that by comparing two rounding
+# errors, and which way they fall depends on the CPU — on the laptop this was
+# measured on, 0; on the server, 1.0, a "perfect match" on a blank wall. Three of
+# the first 28 photos cleaned in production were "matched" that way, one of them
+# on a brake lamp. A real sign fills its window with ink: variance 0.05 and up.
+WM_REG_MIN_WINDOW_VAR = 0.004
+
+
+def _wm_window_var(lik, tw, th):
+    """Variance of `lik` under every tw x th window, laid out like matchTemplate's result."""
+    a = lik.astype(np.float64)
+    kw = dict(ksize=(tw, th), anchor=(0, 0), normalize=True, borderType=cv2.BORDER_REPLICATE)
+    m1 = cv2.boxFilter(a, cv2.CV_64F, **kw)
+    m2 = cv2.boxFilter(a * a, cv2.CV_64F, **kw)
+    return (m2 - m1 * m1)[:lik.shape[0] - th + 1, :lik.shape[1] - tw + 1]
+
+
 def _wm_best_match(lik, glyph, scales, box, rx0, ry0):
     """Best (score, x, y, w, h) of the design over `lik` at the given scales, in
     full-image coordinates. A candidate must overlap the detector's box: the
@@ -641,7 +688,11 @@ def _wm_best_match(lik, glyph, scales, box, rx0, ry0):
         if tw < 40 or tw >= lik.shape[1] or th >= lik.shape[0]:
             continue
         t = cv2.resize(glyph, (tw, th), interpolation=cv2.INTER_AREA).astype(np.float32) / 255.0
-        _, score, _, loc = cv2.minMaxLoc(cv2.matchTemplate(lik, t, cv2.TM_CCOEFF_NORMED))
+        res = cv2.matchTemplate(lik, t, cv2.TM_CCOEFF_NORMED)
+        res[~np.isfinite(res) | (_wm_window_var(lik, tw, th) < WM_REG_MIN_WINDOW_VAR)] = -1.0
+        _, score, _, loc = cv2.minMaxLoc(res)
+        if score <= -1.0:
+            continue                                    # nothing in the region but bare wall
         px, py = rx0 + loc[0], ry0 + loc[1]
         ix = max(0, min(px + tw, x1) - max(px, x0))
         iy = max(0, min(py + th, y1) - max(py, y0))
@@ -718,10 +769,13 @@ def wordmark_accepted(reg):
     """Is this placement the wordmark? See the table above WM_REG_MIN_MSCORE."""
     if reg is None:
         return False
+    # A design of which nothing shows is not there, whatever the match scored:
+    # the lowest "visible" among 159 checked removals is 0.39.
+    if reg["visible"] < WM_REG_MIN_VISIBLE:
+        return False
     if reg["score"] >= WM_REG_MIN_SCORE:
         return True
-    return (reg["mscore"] >= WM_REG_MIN_MSCORE and reg["visible"] >= WM_REG_MIN_VISIBLE
-            and reg["score"] >= WM_REG_SCORE_FLOOR)
+    return reg["mscore"] >= WM_REG_MIN_MSCORE and reg["score"] >= WM_REG_SCORE_FLOOR
 
 
 def _ell(r):

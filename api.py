@@ -57,7 +57,10 @@ LOGO = core.load_logo()
 # on the photo, repaint the part of it that is showing as plain wall (no model
 # draws anything for it; LaMa is for the plate), stop at the car's outline, and
 # take off nothing at all when the job could only be done in part.
-ALGO_VERSION = os.environ.get("REBRAND_ALGO_VERSION", "18")
+# v19: a blank window of the map no longer scores as a perfect match (see
+# WM_REG_MIN_WINDOW_VAR) — v18 was live for an hour and its hosted results must
+# not be served from cache.
+ALGO_VERSION = os.environ.get("REBRAND_ALGO_VERSION", "19")
 
 # Optional API-key auth: set REBRAND_API_KEY in the environment to require it.
 API_KEY = os.environ.get("REBRAND_API_KEY")
