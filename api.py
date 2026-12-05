@@ -77,7 +77,19 @@ LOGO = core.load_logo()
 # reading the word turned away about 100 real placeholders on the live pickup
 # list — plates seen at an angle, and plates whose lettering is not "white" by
 # the numbers. 82 of them are taken now; none of the 2,148 found before changed.
-ALGO_VERSION = os.environ.get("REBRAND_ALGO_VERSION", "21")
+# v22: the sign comes off as a patch of wall, not as letters (see WM_FILL_GLOW).
+# v21 filled the letters alone and left the wall they light or shade standing
+# round them, so "Encar" stayed readable in pale grey — or as a dark smear under
+# the white sign — on photos counted as clean. Every removal looks different
+# under v22 and none may come back from cache.
+# Also v22: the sides of raised letters come off with them (WM_FILL_RIM); the
+# letter at the dim end of an unevenly lit wall is no longer left standing
+# (WM_WALL_TILT — it finishes a removal, it never starts one, and a piece only
+# it clears must stand free of the car: WM_WALL_TILT_CONTACT); and a "removal"
+# that covers under a quarter of the design is reported as not done
+# (WM_FILL_MIN_OF_DESIGN) — an outdoor photo with no sign on it was being marked
+# on its fence, and a van was counted as cleaned with "car" standing whole.
+ALGO_VERSION = os.environ.get("REBRAND_ALGO_VERSION", "22")
 
 # Optional API-key auth: set REBRAND_API_KEY in the environment to require it.
 API_KEY = os.environ.get("REBRAND_API_KEY")

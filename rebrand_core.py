@@ -909,7 +909,8 @@ def _wm_register_in(img, box, glyph):
             fine = _wm_best_match(lik, glyph, s0 * np.linspace(0.94, 1.06, 13), box, rx0, ry0) or coarse
         if out is None or fine[0] > out["score"]:
             out = {"score": fine[0], "tint": tint, "x": fine[1], "y": fine[2], "w": fine[3], "h": fine[4],
-                   "lik": lik, "L": lightness, "origin": (rx0, ry0), "size": (rx1 - rx0, ry1 - ry0)}
+                   "lik": lik, "L": lightness, "origin": (rx0, ry0), "size": (rx1 - rx0, ry1 - ry0),
+                   "frame": (W, H)}
     return out
 
 
@@ -1219,6 +1220,9 @@ WM_FILL_MOAT_PX = ((6.0, 10.0), (3.0, 6.0))
 # sign taken off is not a cleaned photo, and once the result is hosted the bulk
 # pass will not come back to it.
 WM_FILL_MIN_COVERAGE = float(os.environ.get("REBRAND_WM_FILL_MIN_COVERAGE", "0.90"))
+# ...and the least of the design, at the size it was placed, that a fill must
+# cover before it may be called a removal at all (see where coverage is worked out).
+WM_FILL_MIN_OF_DESIGN = float(os.environ.get("REBRAND_WM_FILL_MIN_OF_DESIGN", "0.26"))
 # The CAR LINE (_wm_car_below). The sign is on the wall and the car stands in
 # front of it, so there is a line — the car's outline — below which nothing is
 # sign, whatever colour it is. Every test above this one asks "does this pixel
@@ -1265,6 +1269,103 @@ WM_FILL_HALO_TOL = 22.0         # lightness: how far from wall a halo pixel may 
 WM_FILL_GUARD_PX = 2
 WM_FILL_CHROMA_BAND_PX = 8
 WM_FILL_MIN_REST_PX = 40        # smaller leftovers of the old mask are rims, not strokes
+# RAISED LETTERING. One studio's sign is not painted on the wall, it stands off
+# it: each letter has a red face, a grey side as deep as half a stroke, and a
+# shadow. Every test above reads the red face. Painted over on its own, the face
+# goes and the sides stay, and "Encar" is as readable from its outline as it was
+# in red — 20-odd photos of 3,342 went out like that and were counted clean,
+# because nothing that looks for the sign's COLOUR can see what is left.
+# So what is left is looked for by what it is: matter that is not wall, lying
+# against a letter that is coming off, no thicker than a letter, with wall or
+# filled letter all the way round it — and nothing of the car's in reach.
+WM_FILL_RIM = os.environ.get("REBRAND_WM_FILL_RIM", "1") == "1"
+WM_FILL_RIM_REACH = 0.70        # of a stroke: how far from a letter its side may lie
+WM_FILL_RIM_THICK = 0.50        # of a stroke: half-thickness above which it is not a side
+WM_FILL_RIM_RING = 0.85         # share of its surroundings that must be wall or filled letter
+# The car line cannot be asked here. It reads "matter under a stroke" as the
+# car's outline, and the side of a raised letter is exactly that: on this sign
+# it draws a bar a few columns wide down from every letter, and the sides — 1,411
+# of the 1,904 pixels left on one photo — are all "car". A car is wider than
+# that. Only the part of the line's verdict that is at least this wide, in
+# strokes, is taken as car outright; a narrower bar is given up only if what
+# lies under it is bare wall again (this share of it, at most, may be anything
+# else); and a side must still not touch what is left.
+# Red signs only. In the dark studio the sign is flat, and there the car line is
+# the one thing that tells a white pillar standing against dark glass from a
+# white letter standing against a dark wall: tried there, this counted a
+# pillar as a piece of sign left behind and declined a photo v20 cleaned.
+WM_FILL_RIM_CAR_WIDE = 1.2
+WM_FILL_RIM_BAR_BARE = 0.10
+# THE WALL IS NOT ONE COLOUR. It is lit from one side, and across the width of
+# the sign its lightness can run 25 levels — more than WM_REG_WALL_TOL. Held to
+# one number, the wall at the far end of the sign stops being "wall": the last
+# letter then has no bare wall round it, is taken for a letter run into the car
+# and left standing, and is not even counted as left, because that count asks
+# the same question. Photos went out reading "r". Where a plane describes the
+# ring of wall round the sign better than a constant does, the scene is read
+# with the plane taken out.
+WM_WALL_TILT = os.environ.get("REBRAND_WM_WALL_TILT", "1") == "1"
+WM_WALL_TILT_MIN_SPAN = 10.0    # levels across the sign below which one number does
+WM_WALL_TILT_MAX_SPAN = 120.0   # ...and above which this is not lighting (a spot-lit wall measured 84)
+WM_WALL_TILT_GAIN = 0.05        # of the ring: how much more of it the plane must explain
+WM_WALL_TILT_MIN_FIT = 0.55     # of the ring: how much of it the plane must explain at all
+WM_WALL_TILT_MIN_GAIN_PX = 30   # pixels of sign the plane has to account for that one number did not
+# WHAT THE PLANE ALONE LETS THROUGH MUST STAND FREE. A piece is taken for a
+# letter on the wall when WM_FILL_WALL_CONTACT of the ground round it is bare
+# wall — a quarter, low on purpose: a letter half behind a roof is still a
+# letter. With the plane out, more of a photo is "wall": the glass of a rear
+# window, the wall above a roof box, a roof rail against the light. Pieces the
+# one number had left alone for standing on the car then cleared that quarter
+# and were painted over: four brake lamps, a tail-light, two roof rails, the
+# corner of a roof box, a window pillar, two roof corners and the roof edge of
+# a red pickup — twelve photos of the 64 the plane was used on, each piece with
+# between 0.26 and 0.58 of its ground on wall. The letters the plane is for
+# stand at the dim END of the wall, clear of the car: 0.64 to 0.99 on the same
+# 64. So a piece that only the plane clears is held to this bar instead; one the
+# single number clears too is not touched by it.
+# The bar sits in a gap six hundredths wide, and that is all the room there is:
+# at 0.70 three removals the plane finishes well were declined outright, because
+# a letter held back keeps its neighbours from being filled. Every promoted
+# piece under 0.81 was looked at, original beside result, before it was set.
+# A photo of a kind not on the pickup list has not been.
+# Cost: a letter on two photos and part of the script on one go back to what
+# the single number makes of them, which is what v21 made of them.
+WM_WALL_TILT_CONTACT = float(os.environ.get("REBRAND_WM_WALL_TILT_CONTACT", "0.62"))
+# THE WALL ROUND A LIT SIGN IS NOT THE WALL. A red sign throws its light and its
+# colour onto a glossy wall, a raised one a shadow: in the letters' counters,
+# between the letters and for most of a stroke round them the wall is a few
+# levels off what it is a hand's width away (+6 and +11 on the two photos this
+# was measured on). Painting the letters alone leaves two things. That ring,
+# standing exactly where the letters' outlines were. And letters filled with
+# the ring's lightness, not the wall's — the fill is interpolated from "known"
+# wall, and the nearest known wall WAS the ring. Together they read "Encar" in
+# pale grey, on photos the count called clean: nothing is left of the sign's
+# colour for any test here to find.
+# So the sign comes off as a patch of wall and not as letters. The hull of the
+# fill and a margin round it is repainted with it, wherever what stands there is
+# bare wall give or take that light, and wall is taken as known only outside it.
+# The white sign has the same fault with the sign reversed — its letters stand
+# off the wall and shade it, and "Encar" stayed readable as a dark smear on the
+# coral wall and as grey traces on the grey one. It was kept out at first for
+# fear of the dark studio, where an aerial or a rail crossing the patch is not
+# far from the wall's own lightness; 53 white-sign removals compared side by
+# side showed no car touched and every smear gone, so it is on for both. The
+# second switch turns it off for white signs alone.
+WM_FILL_GLOW = os.environ.get("REBRAND_WM_FILL_GLOW", "1") == "1"
+WM_FILL_GLOW_BRIGHT = os.environ.get("REBRAND_WM_FILL_GLOW_BRIGHT", "1") == "1"
+WM_FILL_GLOW_CLOSE = 1.0        # of a stroke: a gap this wide between filled pixels is inside the sign
+WM_FILL_GLOW_REACH = 0.8        # of a stroke: how far round the sign its light is taken to reach
+WM_FILL_GLOW_TOL = 30.0         # levels, any channel, from the estimated wall: beyond it a pixel is matter, not light
+WM_FILL_GLOW_FEATHER = 1.0      # of a stroke: the patch's edge is blended out over this, on open wall
+WM_FILL_GLOW_EASE = 0.5         # of a stroke: ...and over this from the inside, where something stops it
+WM_FILL_GLOW_SHADE = float(os.environ.get("REBRAND_WM_FILL_GLOW_SHADE", "2.5"))  # of a stroke: shading wider than this is the wall's, 0 = off
+# What a raised letter leaves that is not light: the glint along its bevel, pure
+# white, in a line of specks where its edge was. Too far from the wall to be
+# light on it, and so not painted — a dotted outline of the word. A speck that
+# the patch closes round on every side, thinner than a letter, touching nothing
+# that was kept out, is not the car: the car is joined to the rest of the car.
+WM_FILL_GLOW_ISLAND_AREA = 1.5  # of a stroke squared: the most such a speck may cover
+WM_FILL_GLOW_ISLAND_THICK = 0.3 # of a stroke: its half-thickness at most
 _WM_STROKE_FRAC = None
 _WM_PIECE_LOG = None            # set to a list to collect per-piece measurements (analysis only)
 _WM_CAR_LOG = None              # set to a dict to collect the car line's columns (analysis only)
@@ -1780,8 +1881,84 @@ def _wm_slab(moat, moat_tinted):
     return hv | (cv2.warpAffine(dg.astype(np.uint8), Mi, (w, h), flags=cv2.INTER_NEAREST) > 0)
 
 
+def _wm_wall_tilt(L8, ring, wall_l, box):
+    """The wall's lightness as a plane, less its level: what to take off the
+    crop so that one number describes the wall again. None when one number
+    already does, or when no plane does. `box` is the sign's (x0, y0, x1, y1) in
+    the crop — the span that matters is the one across the sign. See
+    WM_WALL_TILT."""
+    ys, xs = np.nonzero(ring)
+    if xs.size < 400:
+        return None
+    v = L8[ring].astype(np.float64)
+    xm, ym = float(xs.mean()), float(ys.mean())
+    X = np.stack([np.ones(xs.size), xs - xm, ys - ym], 1)
+    n0 = int((np.abs(v - wall_l) < WM_REG_WALL_TOL).sum())
+    coef = np.array([wall_l, 0.0, 0.0])
+    # Trimmed, and tightened as it goes: the car is in the ring too, and a fit
+    # that listens to it tilts the wall towards the roof.
+    for tol in (36.0, 26.0, 18.0, WM_REG_WALL_TOL, WM_REG_WALL_TOL):
+        m = np.abs(v - X @ coef) < tol
+        if int(m.sum()) < 300:
+            return None
+        coef = np.linalg.lstsq(X[m], v[m], rcond=None)[0]
+    n1 = int((np.abs(v - X @ coef) < WM_REG_WALL_TOL).sum())
+    if _WM_DBG is not None:
+        _WM_DBG["tilt"] = {"n0": n0 / v.size, "n1": n1 / v.size, "dx": float(coef[1]), "dy": float(coef[2]),
+                           "span": float(abs(coef[1]) * (box[2] - box[0]) + abs(coef[2]) * (box[3] - box[1]))}
+    if n1 < n0 + WM_WALL_TILT_GAIN * v.size or n1 < WM_WALL_TILT_MIN_FIT * v.size:
+        return None
+    x0, y0, x1, y1 = box
+    span = abs(coef[1]) * (x1 - x0) + abs(coef[2]) * (y1 - y0)
+    if not (WM_WALL_TILT_MIN_SPAN <= span <= WM_WALL_TILT_MAX_SPAN):
+        return None
+    yy, xx = np.mgrid[0:L8.shape[0], 0:L8.shape[1]]
+    return (coef[1] * (xx - xm) + coef[2] * (yy - ym)).astype(np.float32)
+
+
 def _wm_sign_pixels(reg, crop):
+    """_wm_sign_pixels_with, under whichever reading of the wall leaves less of
+    the sign unaccounted for: one lightness, or a plane (WM_WALL_TILT).
+
+    The plane is not trusted on its own word. Where a grey cargo box stands in
+    the ring of wall it is a step, not a slope, and a plane laid through it
+    took the wall away from the letter beside the box: a "c" that had been
+    repainted was left standing. So both readings are made and compared on
+    what they leave — letters neither repainted nor counted as on the car."""
+    if WM_WALL_TILT:
+        tilted = _wm_sign_pixels_with(reg, crop, True)
+        if tilted is not False:
+            flat = _wm_sign_pixels_with(reg, crop, False)
+            use = False
+            if tilted is not None and flat is not None:
+                rest = lambda sp: int((sp[2]["fused"] | sp[2]["left"]).sum())
+                use = (rest(tilted) + WM_WALL_TILT_MIN_GAIN_PX < rest(flat)
+                       and int(tilted[2]["sign"].sum()) >= int(flat[2]["sign"].sum()))
+            if _WM_DBG is not None:
+                _WM_DBG["tilt_applied"] = use
+            # The plane may finish a removal. It may not be the reason for one.
+            # Its work is the letter at the dim end of the wall that one number
+            # left standing, on a photo that was being cleaned anyway (56 on the
+            # pickup list, up to 2,800 pixels of sign each). On six more it
+            # lifted the coverage of a photo the flat reading had declined over
+            # the bar — and one of those was a red pickup whose roof corner and
+            # door mirror were in the fill under EITHER reading: the decline was
+            # the only thing keeping that fill off the car. Three of the six
+            # came out clean, one fair, one with pieces of letters left. Not a
+            # trade worth a car, so what the flat reading declines stays declined.
+            if use and flat[2]["coverage"] < WM_FILL_MIN_COVERAGE <= tilted[2]["coverage"]:
+                tilted[2]["coverage"] = flat[2]["coverage"]
+            return tilted if use else flat
+    if _WM_DBG is not None:
+        _WM_DBG["tilt_applied"] = False
+    return _wm_sign_pixels_with(reg, crop, False)
+
+
+def _wm_sign_pixels_with(reg, crop, tilted):
     """Which pixels are sign-on-wall, certain enough to paint wall over.
+
+    `tilted` reads the wall as a plane; the answer is then False when no plane
+    applies (the flat reading is the only one).
 
     Returns (fill, known, ctx) as boolean maps in `lik` coordinates — the pixels
     to replace, the wall pixels to interpolate from, and what the fill needs —
@@ -1815,14 +1992,32 @@ def _wm_sign_pixels(reg, crop):
     if int(ring.sum()) < 50:
         return None
     wall_l = float(np.median(L8[ring]))
+    L8_flat, wall_l_flat = L8, wall_l
+    if tilted:
+        py, px = np.nonzero(placed > 0)
+        tilt = _wm_wall_tilt(L8, ring, wall_l, (int(px.min()), int(py.min()), int(px.max()), int(py.max())))
+        if tilt is None:
+            return False
+        # Everything below asks "how far is this from the wall" — of the
+        # lightness. Taking the plane out here answers it for all of them.
+        L8 = L8 - tilt
+        Ls = Ls - tilt * (100.0 / 255.0)
+        wall_l = float(np.median(L8[ring]))
     wall_like = np.abs(L8 - wall_l) < WM_REG_WALL_TOL
     near_wall = np.abs(L8 - wall_l) < 40.0
+    wall_like_flat = np.abs(L8_flat - wall_l_flat) < WM_REG_WALL_TOL    # see WM_WALL_TILT_CONTACT
     wsel = ring & wall_like
     if int(wsel.sum()) < 30:
         wsel = ring
     WL, WA, WB = float(np.median(Ls[wsel])), float(np.median(A[wsel])), float(np.median(B[wsel]))
     wall_lik = float(np.median(lik[wsel]))
     below, seen_through, merged = _wm_car_below(parts, lik, L8, wall_l, stroke, thin_map=reg["tint"] == "bright")
+    if tilted:
+        # The plane may add wall. It may not take away car: with the plane out,
+        # a roof can come to within tolerance of the wall and drop off the car
+        # line, and the car line is what keeps a roof the colour of the sign
+        # from being painted. The line drawn without the plane still holds.
+        below = below | _wm_car_below(parts, lik, L8_flat, wall_l_flat, stroke, thin_map=reg["tint"] == "bright")[0]
     car_s = np.zeros(tint.shape, bool)          # see WM_SCRIPT_SOLID_FRAC
     if len(parts) > 1:
         k = max(9, int(round(WM_SCRIPT_SOLID_FRAC * reg["w"]))) | 1
@@ -2012,6 +2207,9 @@ def _wm_sign_pixels(reg, crop):
                 is_sign = False
         clean = (is_sign and on_strokes >= WM_FILL_ON_STROKES
                  and sh_wall >= WM_FILL_WALL_CONTACT)
+        if clean and tilted and sh_wall < WM_WALL_TILT_CONTACT:
+            sh_wall_flat = float((ground & wall_like_flat[y0:y1, x0:x1] & ~tint[y0:y1, x0:x1]).sum()) / max(1, int(ground.sum()))
+            clean = sh_wall_flat >= WM_FILL_WALL_CONTACT        # see WM_WALL_TILT_CONTACT
         if _WM_PIECE_LOG is not None:
             _WM_PIECE_LOG.append({"area": nt, "inside": inside, "on2": on_strokes, "sh_other": sh_other,
                                   "sh_ok": sh_ok, "sh_wall": sh_wall, "clean": bool(clean), "sign": bool(is_sign),
@@ -2054,6 +2252,72 @@ def _wm_sign_pixels(reg, crop):
         rg = _dil(c, 2) & ~c
         if float((rg & (wall_like[y0:y1, x0:x1] | fill[y0:y1, x0:x1])).sum()) >= 0.8 * max(1, int(rg.sum())):
             fill[y0:y1, x0:x1] |= c
+    # The sides of raised letters (WM_FILL_RIM). Those that cannot be vouched
+    # for are counted as sign left standing, below, like a letter would be.
+    rim_left = np.zeros(tint.shape, bool)
+    if WM_FILL_RIM and reg["tint"] == "chroma" and sign.any():
+        rim_px = max(3, int(round(WM_FILL_RIM_REACH * stroke)))
+        rim_zone = _dil(sign, rim_px)
+        kw = max(5, int(round(WM_FILL_RIM_CAR_WIDE * stroke))) | 1
+        wide = cv2.morphologyEx(below.astype(np.uint8), cv2.MORPH_OPEN, np.ones((1, kw), np.uint8)) > 0
+        # ...and a narrow bar of it is a letter's side only if nothing else
+        # stands in it further down. Under a pillar, a post or an antenna the
+        # car goes on; under a side there is wall again.
+        matter = ((~halo_ok) | tint) & ~fill & ~sign
+        side_bar = np.zeros(tint.shape, bool)
+        nb2, labb2, stb2, _ = cv2.connectedComponentsWithStats((below & ~wide).astype(np.uint8), connectivity=8)
+        for i in range(1, nb2):
+            x, y, w, h = (stb2[i, cv2.CC_STAT_LEFT], stb2[i, cv2.CC_STAT_TOP],
+                          stb2[i, cv2.CC_STAT_WIDTH], stb2[i, cv2.CC_STAT_HEIGHT])
+            c = labb2[y:y + h, x:x + w] == i
+            ink = np.nonzero((sign | fill)[:, x:x + w].any(axis=1))[0]
+            if ink.size == 0:
+                continue        # not under a letter at all
+            # (a side runs the height of its letter, so "further down" starts
+            # under the letters, a side's depth clear of them)
+            y_under = int(ink.max()) + rim_px + 1 - y
+            if y_under >= h:
+                continue        # the letters stand on it: nothing to judge by, it stays car
+            # ...and ends two strokes on: the bar runs to the bottom of the crop,
+            # and the car it meets down there says nothing about its top.
+            ya, yb = max(0, y_under), min(h, max(0, y_under) + int(round(2 * stroke)))
+            lower = c[ya:yb, :]
+            n = int(lower.sum())
+            if n >= 20 and float((lower & matter[y + ya:y + yb, x:x + w]).sum()) < WM_FILL_RIM_BAR_BARE * n:
+                side_bar[y:y + h, x:x + w] |= c
+        cars = ((below & ~side_bar) | through | car_s | _dil(bodies, WM_FILL_GUARD_PX) | fused | not_sign
+                | _dil(twin, WM_FILL_GUARD_PX + 2))
+        # (`other` is tint the colour test dropped. What is left of it by now,
+        # inside the design, leans on a side — which is why it failed to be
+        # noise — or is the car, and then it runs on out of reach or touches it.)
+        offw = ((~halo_ok) | other) & ~fill & ~cars
+        bare = (halo_ok & ~cars & ~other) | fill
+        nr, labr, str_, _ = cv2.connectedComponentsWithStats(offw.astype(np.uint8), connectivity=8)
+        grown = fill.copy()
+        if _WM_DBG is not None:
+            _WM_DBG.update(rim_offw=offw.copy(), rim_zone=rim_zone.copy(), rim_cars=cars.copy(), rim_bare=bare.copy(),
+                           rim_fill0=fill.copy())
+        for i in np.unique(labr[_dil(fill, 1) & offw]):
+            if i == 0 or str_[i, cv2.CC_STAT_AREA] < 3:
+                continue
+            x, y, w, h = (str_[i, cv2.CC_STAT_LEFT], str_[i, cv2.CC_STAT_TOP],
+                          str_[i, cv2.CC_STAT_WIDTH], str_[i, cv2.CC_STAT_HEIGHT])
+            y0, y1, x0, x1 = max(0, y - 4), min(tint.shape[0], y + h + 4), max(0, x - 4), min(tint.shape[1], x + w + 4)
+            c = labr[y0:y1, x0:x1] == i
+            if (c & ~rim_zone[y0:y1, x0:x1]).any():
+                continue        # runs on out of the letters' reach: a rail, a lamp track, the car
+            rg = _dil(c, 2) & ~c
+            n = max(1, int(rg.sum()))
+            standing = float((rg & bare[y0:y1, x0:x1]).sum()) / n
+            if (rg & cars[y0:y1, x0:x1]).any() or standing < WM_FILL_RIM_RING:
+                continue        # leans on the car: not ours to judge, and not counted
+            if float(cv2.distanceTransform(c.astype(np.uint8), cv2.DIST_L2, 3).max()) > WM_FILL_RIM_THICK * stroke:
+                if str_[i, cv2.CC_STAT_AREA] >= WM_REG_MIN_SPECK_PX:
+                    rim_left[y0:y1, x0:x1] |= c
+                continue        # as thick as a letter, on the wall, and not one of ours
+            grown[y0:y1, x0:x1] |= c
+        fill = grown
+
     # How much of the sign that is showing this takes off. What is left standing
     # is tint that stays confined to the design and stands on the wall: a letter
     # the tests above would not vouch for. Tint that runs on out of the design
@@ -2098,11 +2362,56 @@ def _wm_sign_pixels(reg, crop):
         rg = _dil(c, 3) & ~c
         if float((rg & (wall_like[y0:y1, x0:x1] | fill[y0:y1, x0:x1])).sum()) >= WM_LEFT_UNDER_WALL * max(1, int(rg.sum())):
             left[y0:y1, x0:x1] |= c
+    left |= rim_left
     coverage = took / max(1.0, float(took + int(left.sum())))
-    known = wall_like & ~_dil(fill, 3) & (soft < 0.08) & ~_dil(other | fused | not_sign, 2)
+    # A removal has to remove something. Coverage is a share of what was FOUND,
+    # and a reading of the scene that has gone wrong finds next to nothing: a
+    # photo with a roof box went out as "removed" on 64 pixels of fill and a
+    # coverage of 1.000, with "ar" in red still standing beside the box, and an
+    # outdoor photo with no sign on it at all was marked on its fence. So the
+    # fill is also held against the design itself, at the size it was placed.
+    # Over the 3,432 removals on the pickup list: the four that fill under a
+    # quarter of the design (0.01, 0.09, 0.23, 0.25) are those two, a van with
+    # "car" left standing whole and one with "ua" left of "uar"; from 0.28 up,
+    # every one looked at took off what was showing — a sign mostly hidden
+    # behind the cab has little showing, and that is not a fault.
+    # (Tried first against what registration said was showing, i.e. times
+    # "visible": that declined three clean removals, because a pale roof under
+    # the hidden letters counts as visible ink.)
+    of_design = float(fill.sum()) / max(1.0, float((reg["placed"] > 0).sum()))
+    if of_design < WM_FILL_MIN_OF_DESIGN:
+        coverage = min(coverage, of_design)
+    # The wall the sign lights (WM_FILL_GLOW): repainted with the letters, and
+    # not listened to as wall. Never counted as sign taken off — coverage is
+    # about letters.
+    free = halo_ok & ~keep_out & ~below & ~fused & ~not_sign & ~left
+    glow = np.zeros(tint.shape, bool)
+    patch = np.zeros(tint.shape, bool)
+    if WM_FILL_GLOW and (reg["tint"] == "chroma" or WM_FILL_GLOW_BRIGHT) and fill.any():
+        hull = cv2.morphologyEx(fill.astype(np.uint8), cv2.MORPH_CLOSE,
+                                _ell(max(3, int(round(WM_FILL_GLOW_CLOSE * stroke))))) > 0
+        glow_px = max(2, int(round(WM_FILL_GLOW_REACH * stroke)))
+        patch = _dil(hull, glow_px)
+        # This crop is a window on the photo, and nothing here sees past it. A
+        # patch that ran to the window's edge would have no wall beyond it to
+        # be tied to, and would end there in a straight line. It stops short —
+        # except where the window's edge is the photo's own.
+        (ox_, oy_), (cw_, ch_), (fw_, fh_) = reg["origin"], reg["size"], reg.get("frame", (0, 0))
+        gap = glow_px + 4
+        if oy_ > 0:
+            patch[:gap, :] = False
+        if oy_ + ch_ < fh_:
+            patch[-gap:, :] = False
+        if ox_ > 0:
+            patch[:, :gap] = False
+        if ox_ + cw_ < fw_:
+            patch[:, -gap:] = False
+        glow = patch & ~fill & free
+    known = wall_like & ~_dil(fill | glow, 3) & (soft < 0.08) & ~_dil(other | fused | not_sign, 2)
     return fill, known, {"wall_like": wall_like, "keep_out": keep_out, "solid": solid, "sign": sign,
                          "soft": soft, "stroke": stroke, "fused": fused, "not_sign": not_sign, "other": other,
-                         "coverage": coverage, "left": left, "below": below, "lik": lik}
+                         "coverage": coverage, "left": left, "below": below, "lik": lik,
+                         "glow": glow, "free": free, "patch": patch}
 
 
 def _wm_smooth_from(img, known, sigmas=(2, 4, 8, 16, 32, 64)):
@@ -2152,7 +2461,8 @@ def _wm_wall_fill(img, reg):
     est = _wm_smooth_from(crop, known)
     # The interpolation can only be as good as "known", and a car as dark as a
     # dark wall gets into it. The wall right beside the sign bounds the answer.
-    near = known & _dil(fill, int(round(2 * ctx["stroke"])))
+    glow = ctx["glow"]
+    near = known & _dil(fill | glow, int(round(2 * ctx["stroke"])))
     if int(near.sum()) >= 100:
         px = crop[near].astype(np.float32)
         med = np.median(px, axis=0)
@@ -2167,8 +2477,60 @@ def _wm_wall_fill(img, reg):
     rng = np.random.default_rng(zlib.crc32(np.ascontiguousarray(crop).tobytes()) & 0xFFFFFFFF)
     grain = cv2.GaussianBlur(rng.normal(0, 1, (h, w)).astype(np.float32), (0, 0), 0.7)
     grain *= 0.8 * sig / max(1e-6, float(grain.std()))
-    feather = cv2.GaussianBlur(fill.astype(np.float32), (0, 0), 1.0) * (ctx["wall_like"] & ~ctx["keep_out"])
-    alpha = np.where(fill, 1.0, feather)[..., None]
+    paint = fill
+    if glow.any():
+        # Light on the wall is a few levels; anything further from the wall
+        # than that is something standing there, and stays.
+        is_light = np.abs(crop.astype(np.float32) - est).max(axis=2) < WM_FILL_GLOW_TOL
+        paint = fill | (glow & is_light)
+        if WM_FILL_GLOW_SHADE > 0:
+            # The estimate comes from outside the patch, and across a hole this
+            # size it flattens the wall's own shading: the patch then shows as a
+            # patch, with an edge wherever it stops short (at the car line).
+            # What the wall does over distances much longer than a letter is not
+            # the sign, so that much of the difference is given back — to the
+            # letters too, which is what keeps them from standing out of it.
+            seen = (glow & is_light) | (known & _dil(paint, int(round(2 * ctx["stroke"]))))
+            wseen = seen.astype(np.float32)
+            sg = WM_FILL_GLOW_SHADE * ctx["stroke"]
+            num = cv2.GaussianBlur((crop.astype(np.float32) - est) * wseen[..., None], (0, 0), sg)
+            den = cv2.GaussianBlur(wseen, (0, 0), sg)
+            est = est + np.where(den[..., None] > 0.05, num / np.maximum(den, 1e-6)[..., None], 0.0)
+        # ...and the specks the patch closes round (WM_FILL_GLOW_ISLAND_AREA).
+        hole = ctx["patch"] & ~paint
+        isle = np.zeros(fill.shape, bool)
+        nh, labh, sth, _ = cv2.connectedComponentsWithStats(hole.astype(np.uint8), connectivity=8)
+        if nh > 1:
+            barred = (ctx["keep_out"] | ctx["below"] | ctx["fused"] | ctx["not_sign"] | ctx["left"]
+                      | _dil(~ctx["patch"], 1))
+            joined = set(np.unique(labh[hole & barred]).tolist())
+            st2 = ctx["stroke"] * ctx["stroke"]
+            for i in range(1, nh):
+                if i in joined or sth[i, cv2.CC_STAT_AREA] > WM_FILL_GLOW_ISLAND_AREA * st2:
+                    continue
+                x, y, w_, h_ = (sth[i, cv2.CC_STAT_LEFT], sth[i, cv2.CC_STAT_TOP],
+                                sth[i, cv2.CC_STAT_WIDTH], sth[i, cv2.CC_STAT_HEIGHT])
+                c = np.pad(labh[y:y + h_, x:x + w_] == i, 1)
+                if float(cv2.distanceTransform(c.astype(np.uint8), cv2.DIST_L2, 3).max()) > WM_FILL_GLOW_ISLAND_THICK * ctx["stroke"]:
+                    continue
+                paint[y:y + h_, x:x + w_] |= c[1:-1, 1:-1]
+                isle[y:y + h_, x:x + w_] |= c[1:-1, 1:-1]
+        # The light does not stop at the patch's edge, so neither may the
+        # patch: it is blended out, over wall only, by distance.
+        reach = max(2.0, WM_FILL_GLOW_FEATHER * ctx["stroke"])
+        dist = cv2.distanceTransform((~paint).astype(np.uint8), cv2.DIST_L2, 3)
+        feather = np.clip(1.0 - dist / reach, 0.0, 1.0) * (ctx["free"] & is_light)
+        # ...and where it has to stop — at the car line, at whatever stands in
+        # it — it stops the same way, from the inside: what lies beyond is not
+        # ours to match, and a patch that ends square against it is an edge
+        # where there was none. The letters themselves are not let off.
+        solid_px = fill | isle
+        stop = cv2.distanceTransform((ctx["free"] | solid_px).astype(np.uint8), cv2.DIST_L2, 3)
+        ease = np.clip(stop / max(2.0, WM_FILL_GLOW_EASE * ctx["stroke"]), 0.0, 1.0)
+        alpha = np.where(solid_px, 1.0, np.where(paint, 1.0, feather) * ease)[..., None]
+    else:
+        feather = cv2.GaussianBlur(fill.astype(np.float32), (0, 0), 1.0) * (ctx["wall_like"] & ~ctx["keep_out"])
+        alpha = np.where(fill, 1.0, feather)[..., None]
     outc = np.clip(alpha * (est + grain[..., None]) + (1 - alpha) * crop.astype(np.float32), 0, 255).astype(np.uint8)
 
     if reg["tint"] == "chroma":
@@ -2176,7 +2538,7 @@ def _wm_wall_fill(img, reg):
         # pixels past its edge — onto the wall and onto the roofline it touches.
         # Out there, repair the COLOUR only. Lightness, and with it every edge
         # of the car, is left exactly as it was.
-        band = _dil(ctx["sign"], WM_FILL_CHROMA_BAND_PX) & ~fill & (ctx["soft"] > 0.05) & ~ctx["solid"]
+        band = _dil(ctx["sign"], WM_FILL_CHROMA_BAND_PX) & ~paint & (ctx["soft"] > 0.05) & ~ctx["solid"]
         # Below the car line a faint fringe is colour that bled off a letter and
         # is repaired; strong tint is paint the colour of the sign and is not.
         band &= ~(ctx["below"] & (ctx["lik"] > 0.6))
