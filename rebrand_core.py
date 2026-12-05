@@ -369,7 +369,8 @@ def detect_watermark_box(img, red):
 # 280 photos 22 were not the placeholder — 13 tail-lights, a reflector, a bag, a
 # kerb, a steering-wheel button — and each was handed to LaMa and smeared. What
 # the placeholder has and they do not, measured on the 97 that were real:
-PLATE_MIN_W_FRAC = 0.06         # of the photo's width (real: 0.066 and up)
+PLATE_MIN_W_FRAC = 0.055        # of the photo's width (real, head-on: 0.066 and up; at an angle 0.056 and up.
+                                # Tail-lights that read like the word are 0.049 and under)
 PLATE_TOP_CLEAR_PX = 8          # a blob cut by the top of the search area continues above it:
                                 # that is a lamp or a body panel (15 of the 22; real ones start 67px lower or more)
 PLATE_MIN_RED = 0.50            # a solid rectangle (real: 0.55 and up; lamps are outlines round a dark lens)
@@ -386,6 +387,11 @@ PLATE_WHITE_CY = (0.10, 0.62)
 # something white in the middle" describes all of them. What only the
 # placeholder has is the word. So, on top of the above:
 PLATE_MAX_ASPECT = 4.3          # real: 1.31-4.00 (two formats, long and US-size); the kerb was 5.2
+PLATE_MIN_ASPECT = float(os.environ.get("REBRAND_PLATE_MIN_ASPECT", "0.9"))
+PLATE_MAX_H_FRAC = float(os.environ.get("REBRAND_PLATE_MAX_H_FRAC", "0.135"))
+PLATE_HEADON_ASPECT = 1.3       # the shape and size the placeholder has seen head-on, which is all the
+PLATE_HEADON_W_FRAC = 0.06      # first rule was measured on (see PLATE_WORD_ODD)
+PLATE_HEADON_H_FRAC = 0.12
 PLATE_MAX_HUE_OFF = 10          # median hue of the field, in OpenCV degrees from pure red. Real: 0-6;
                                 # _red_mask reaches to 20, which is orange — rust, kerbs and amber lenses sat at 14-17
 PLATE_WORD_MIN = 0.45           # the lettering matches the word "Encar" (assets/plate_word.png). Real plates
@@ -422,6 +428,24 @@ PLATE_WIDE_ASPECT = 3.0
                                 #    Round the mirror cap, sitting in a red door, it was 0.21.
 PLATE_WEAK_MIN_TOP = 0.52
 PLATE_WEAK_MAX_RED_ROUND = 0.15
+# THE WORD DECIDES. Everything above PLATE_MAX_ASPECT was written before the
+# word could be read, as stand-ins for it: a share of white, the white's centre,
+# the outline a plate has head-on. With the word read they turned away more
+# plates than lamps. A scan of all 6,095 live photos of the pickup list found
+# about 100 still carrying a placeholder that reads "Encar" plainly, on trucks
+# counted logo-free (the count only knows the wordmark):
+#  - 42 seen at an angle — the three-quarter front view, the first photo of most
+#    listings. The box of a plate turned away from the camera is squarer than
+#    1.3:1 (0.93-1.31 here) and narrower than 0.06 of the photo.
+#  - about 45 whose lettering is not "white" by the numbers: dim in the dark
+#    studio, faded to pink in sunlight, or off-centre in a box widened by the
+#    plate's own edge. They read 0.62-0.91.
+# So a plain reading (PLATE_WORD_SURE) is taken on the word, the field being
+# solid and red and the box not cut by the search area; and only a weak one is
+# held to the stand-ins as well. Squarer or smaller than the placeholder is
+# head-on, a weak reading has to be this good — the one thing this let in at
+# 0.45 was a tail-light reading 0.46, and the plates it costs read 0.43-0.47.
+PLATE_WORD_ODD = 0.50
 
 _PLATE_WORD = None
 
@@ -535,7 +559,8 @@ def detect_plate_box(img, red):
                       int(st[i, cv2.CC_STAT_WIDTH]), int(st[i, cv2.CC_STAT_HEIGHT]))
         # A plate is small and wide. Reject car-panel-sized/shaped blobs so we never
         # inpaint into the vehicle (e.g. a red-bodied car fills the lower half).
-        if not (PLATE_MIN_W_FRAC * W <= w <= 0.28 * W and 0.02 * H <= h <= 0.12 * H and 1.3 <= w / max(h, 1) <= PLATE_MAX_ASPECT):
+        if not (PLATE_MIN_W_FRAC * W <= w <= 0.28 * W and 0.02 * H <= h <= PLATE_MAX_H_FRAC * H
+                and PLATE_MIN_ASPECT <= w / max(h, 1) <= PLATE_MAX_ASPECT):
             continue
         if y - top < PLATE_TOP_CLEAR_PX:
             continue
@@ -543,14 +568,7 @@ def detect_plate_box(img, red):
             continue
         if hsv is None:
             hsv = cv2.cvtColor(img, cv2.COLOR_BGR2HSV)
-        white = (hsv[y:y + h, x:x + w, 2] > 170) & (hsv[y:y + h, x:x + w, 1] < 70)
-        if not (PLATE_WHITE[0] <= float(white.mean()) <= PLATE_WHITE[1]):
-            continue
-        ys, xs = np.where(white)
-        if not (PLATE_WHITE_CX[0] <= float(xs.mean()) / w <= PLATE_WHITE_CX[1]
-                and PLATE_WHITE_CY[0] <= float(ys.mean()) / h <= PLATE_WHITE_CY[1]):
-            continue
-        # Red, not orange; alone, not one of a pair; and it says "Encar".
+        # Red, not orange; and it says "Encar".
         comp = lab[y:y + h, x:x + w] == i
         hue = hsv[y:y + h, x:x + w, 0][comp].astype(np.int32)
         if float(np.median(np.minimum(hue, 180 - hue))) > PLATE_MAX_HUE_OFF:
@@ -558,10 +576,24 @@ def detect_plate_box(img, red):
         word = _plate_word_score(hsv[y:y + h, x:x + w], comp)
         if word < PLATE_WORD_MIN:
             continue
-        if word < PLATE_WORD_SURE and (w / max(h, 1) > PLATE_WIDE_ASPECT or _plate_has_twin(st, n, i)
-                                       or y < PLATE_WEAK_MIN_TOP * H
-                                       or _plate_red_round(hsv, red, x, y, w, h) > PLATE_WEAK_MAX_RED_ROUND):
-            continue
+        if word < PLATE_WORD_SURE:
+            # A weak reading has to look the part in every other way: white
+            # lettering, centred; the shape the placeholder has head-on; alone,
+            # low in the photo, on something that is not red itself.
+            white = (hsv[y:y + h, x:x + w, 2] > 170) & (hsv[y:y + h, x:x + w, 1] < 70)
+            if not (PLATE_WHITE[0] <= float(white.mean()) <= PLATE_WHITE[1]):
+                continue
+            ys, xs = np.where(white)
+            if not (PLATE_WHITE_CX[0] <= float(xs.mean()) / w <= PLATE_WHITE_CX[1]
+                    and PLATE_WHITE_CY[0] <= float(ys.mean()) / h <= PLATE_WHITE_CY[1]):
+                continue
+            odd = w / max(h, 1) < PLATE_HEADON_ASPECT or w < PLATE_HEADON_W_FRAC * W or h > PLATE_HEADON_H_FRAC * H
+            if odd and word < PLATE_WORD_ODD:
+                continue
+            if (w / max(h, 1) > PLATE_WIDE_ASPECT or _plate_has_twin(st, n, i)
+                    or y < PLATE_WEAK_MIN_TOP * H
+                    or _plate_red_round(hsv, red, x, y, w, h) > PLATE_WEAK_MAX_RED_ROUND):
+                continue
         return (x, y, w, h)
     return None
 

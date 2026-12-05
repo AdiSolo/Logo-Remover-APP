@@ -73,6 +73,10 @@ LOGO = core.load_logo()
 # round it (see PLATE_WEAK_MIN_TOP). v20 painted out the door mirror of a red
 # pickup — 1 of 1,855 plates it took on the live list, and the copy must not come
 # back from cache when that truck is cleaned again.
+# Also v21: the word decides (see PLATE_WORD_ODD). The shape tests that predate
+# reading the word turned away about 100 real placeholders on the live pickup
+# list — plates seen at an angle, and plates whose lettering is not "white" by
+# the numbers. 82 of them are taken now; none of the 2,148 found before changed.
 ALGO_VERSION = os.environ.get("REBRAND_ALGO_VERSION", "21")
 
 # Optional API-key auth: set REBRAND_API_KEY in the environment to require it.
