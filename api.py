@@ -89,7 +89,14 @@ LOGO = core.load_logo()
 # that covers under a quarter of the design is reported as not done
 # (WM_FILL_MIN_OF_DESIGN) — an outdoor photo with no sign on it was being marked
 # on its fence, and a van was counted as cleaned with "car" standing whole.
-ALGO_VERSION = os.environ.get("REBRAND_ALGO_VERSION", "22")
+# v23: a plate turned away from the camera is read with the panel pulled square
+# (see PLATE_TURNED_SURE). The word is matched head-on, and 36 placeholders on
+# the live pickup list — big American pickups shot from the side, on trucks
+# counted logo-free — read too weakly to be taken. Also: twelve red blobs are
+# tried, not six (PLATE_TRY_BLOBS), and the long plate may measure 4.32
+# (PLATE_MAX_ASPECT). 47 more plates on the 6,095 originals, ten of them the
+# ones filled by hand after v21; none of the 2,230 taken before changed.
+ALGO_VERSION = os.environ.get("REBRAND_ALGO_VERSION", "23")
 
 # Optional API-key auth: set REBRAND_API_KEY in the environment to require it.
 API_KEY = os.environ.get("REBRAND_API_KEY")

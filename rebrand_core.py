@@ -386,7 +386,10 @@ PLATE_WHITE_CY = (0.10, 0.62)
 # Chevrolet bowtie on a red bonnet, rust and a kerb in outdoor shots. "Red with
 # something white in the middle" describes all of them. What only the
 # placeholder has is the word. So, on top of the above:
-PLATE_MAX_ASPECT = 4.3          # real: 1.31-4.00 (two formats, long and US-size); the kerb was 5.2
+PLATE_MAX_ASPECT = 4.6          # real: 1.31-4.32 (two formats, long and US-size); the kerb was 5.2. It stood at
+                                # 4.3 on "real: up to 4.00" until a long plate dead ahead measured 4.32, read 0.87
+                                # and stayed on the live site through three builds. Anything wider than
+                                # PLATE_WIDE_ASPECT needs a plain reading anyway, so the word guards this end
 PLATE_MIN_ASPECT = float(os.environ.get("REBRAND_PLATE_MIN_ASPECT", "0.9"))
 PLATE_MAX_H_FRAC = float(os.environ.get("REBRAND_PLATE_MAX_H_FRAC", "0.135"))
 PLATE_HEADON_ASPECT = 1.3       # the shape and size the placeholder has seen head-on, which is all the
@@ -446,6 +449,29 @@ PLATE_WEAK_MAX_RED_ROUND = 0.15
 # head-on, a weak reading has to be this good — the one thing this let in at
 # 0.45 was a tail-light reading 0.46, and the plates it costs read 0.43-0.47.
 PLATE_WORD_ODD = 0.50
+# TURNED TO FACE THE CAMERA. The word is matched the way it is printed, head-on,
+# and a plate seen from the side is not that: its letters lean and bunch, and
+# plates a person reads at a glance read 0.24-0.59. A scan of the 6,095 live
+# pickup photos after v22 found 36 still carrying one, each on a truck counted
+# logo-free — nearly all the first, three-quarter photo of a big American pickup
+# (RAM, GMC, F-150) shot outdoors, where the US-size placeholder hangs steeply
+# turned: a box taller than wide (0.68-0.94 here) and, on eleven, narrower than
+# PLATE_MIN_W_FRAC. Pulled square by its own four corners and read again, the 36
+# read 0.70-0.88. Of the 2,309 other red panels on photos where nothing is
+# taken, the best — tail-lights, every one near the top — reads 0.64, and they
+# stand 0.40-0.50 down the photo where these plates begin at 0.54. So a panel
+# that reads plainly once straightened is a plate, where a plate hangs
+# (PLATE_WEAK_MIN_TOP); and for this reading alone the box may be as squat and
+# as small as those were. Found by looking at every panel the reading ranked
+# high; the earlier scan had trusted the flat reading to rank them.
+PLATE_TURNED_SURE = 0.67
+PLATE_TRY_BLOBS = 12             # red blobs tried, largest first. It was six, and in the studio with the orange
+                                 # backdrop the wall, the floor and the car behind are six red blobs before the
+                                 # plate: two plates reading 0.76 and 0.82 head-on were never looked at (7th, 8th)
+PLATE_TURNED_ASPECTS = (1.5, 2.0, 2.6, 3.3, 4.2)   # the straightened panel is tried at each: its true shape is not known
+PLATE_TURNED_MIN_W_FRAC = 0.040  # real: 0.041 and up
+PLATE_TURNED_MIN_ASPECT = 0.65   # real: 0.68 and up
+PLATE_TURNED_MAX_H_FRAC = 0.145  # real: 0.138 and under
 
 _PLATE_WORD = None
 
@@ -508,6 +534,45 @@ def _plate_word_score(hsv, comp):
     return best
 
 
+def _plate_word_turned(img, blob):
+    """The same reading with the panel first pulled square. `blob` is the red
+    blob in the whole photo. Its outline is taken down to four corners (or, when
+    it will not come down to four, to the tightest slanted rectangle round it),
+    the four are mapped to a head-on rectangle at each shape the placeholder
+    comes in, and the best reading counts (see PLATE_TURNED_SURE)."""
+    cs, _ = cv2.findContours(blob.astype(np.uint8), cv2.RETR_EXTERNAL, cv2.CHAIN_APPROX_SIMPLE)
+    if not cs:
+        return -1.0
+    c = max(cs, key=cv2.contourArea)
+    hull = cv2.convexHull(c)
+    per = cv2.arcLength(hull, True)
+    q = None
+    for eps in (0.02, 0.03, 0.04, 0.05, 0.06, 0.08, 0.10):
+        a = cv2.approxPolyDP(hull, eps * per, True)
+        if len(a) == 4:
+            q = a.reshape(4, 2).astype(np.float32)
+            break
+    if q is None:
+        q = cv2.boxPoints(cv2.minAreaRect(c)).astype(np.float32)
+    q = q[np.argsort(q[:, 1], kind="stable")]
+    t, b = q[:2], q[2:]
+    t, b = t[np.argsort(t[:, 0], kind="stable")], b[np.argsort(b[:, 0], kind="stable")]
+    src = np.array([t[0], t[1], b[1], b[0]], np.float32)
+    if cv2.contourArea(src) < 100:
+        return -1.0                  # four points in a line: nothing to pull square
+    mask = blob.astype(np.uint8) * 255
+    best = -1.0
+    for asp in PLATE_TURNED_ASPECTS:
+        tw, th = int(PLATE_WORD_NORM_H * asp), PLATE_WORD_NORM_H
+        M = cv2.getPerspectiveTransform(src, np.array([[0, 0], [tw - 1, 0], [tw - 1, th - 1], [0, th - 1]], np.float32))
+        comp = cv2.warpPerspective(mask, M, (tw, th), flags=cv2.INTER_NEAREST) > 0
+        if not comp.any():
+            continue
+        flat = cv2.warpPerspective(img, M, (tw, th), flags=cv2.INTER_LINEAR, borderMode=cv2.BORDER_REPLICATE)
+        best = max(best, _plate_word_score(cv2.cvtColor(flat, cv2.COLOR_BGR2HSV), comp))
+    return best
+
+
 def _plate_has_twin(st, n, i):
     """True when another red blob of similar size sits at the same height as
     blob i — the other lamp of a pair, the next letter of a badge."""
@@ -552,28 +617,42 @@ def detect_plate_box(img, red):
     low[:top, :] = 0
     n, lab, st, _ = cv2.connectedComponentsWithStats(low)
     hsv = None
-    for i in sorted(range(1, n), key=lambda j: -int(st[j, cv2.CC_STAT_AREA]))[:6]:
+    for i in sorted(range(1, n), key=lambda j: -int(st[j, cv2.CC_STAT_AREA]))[:PLATE_TRY_BLOBS]:
         if st[i, cv2.CC_STAT_AREA] < 500:
             break
         x, y, w, h = (int(st[i, cv2.CC_STAT_LEFT]), int(st[i, cv2.CC_STAT_TOP]),
                       int(st[i, cv2.CC_STAT_WIDTH]), int(st[i, cv2.CC_STAT_HEIGHT]))
         # A plate is small and wide. Reject car-panel-sized/shaped blobs so we never
         # inpaint into the vehicle (e.g. a red-bodied car fills the lower half).
-        if not (PLATE_MIN_W_FRAC * W <= w <= 0.28 * W and 0.02 * H <= h <= PLATE_MAX_H_FRAC * H
-                and PLATE_MIN_ASPECT <= w / max(h, 1) <= PLATE_MAX_ASPECT):
+        shaped = (PLATE_MIN_W_FRAC * W <= w <= 0.28 * W and 0.02 * H <= h <= PLATE_MAX_H_FRAC * H
+                  and PLATE_MIN_ASPECT <= w / max(h, 1) <= PLATE_MAX_ASPECT)
+        # The box a plate turned well away from the camera has, low in the photo:
+        # judged only by the reading with the panel pulled square (PLATE_TURNED_SURE).
+        turned = (PLATE_TURNED_MIN_W_FRAC * W <= w <= 0.28 * W and 0.02 * H <= h <= PLATE_TURNED_MAX_H_FRAC * H
+                  and PLATE_TURNED_MIN_ASPECT <= w / max(h, 1) <= PLATE_MAX_ASPECT and y >= PLATE_WEAK_MIN_TOP * H)
+        if not (shaped or turned):
             continue
         if y - top < PLATE_TOP_CLEAR_PX:
             continue
+        comp = lab[y:y + h, x:x + w] == i
         if float((red[y:y + h, x:x + w] > 0).mean()) < PLATE_MIN_RED:
-            continue
+            # A plate turned away from the camera is a slanted panel, and a
+            # slanted panel leaves the corners of its own box empty: five of the
+            # 36 (PLATE_TURNED_SURE) were 0.48-0.50 of their box and solid red.
+            # For that reading the panel is measured inside its own outline.
+            shaped = False
+            hull = cv2.contourArea(cv2.convexHull(cv2.findNonZero(comp.astype(np.uint8))))
+            if not turned or float(comp.sum()) < PLATE_MIN_RED * hull:
+                continue
         if hsv is None:
             hsv = cv2.cvtColor(img, cv2.COLOR_BGR2HSV)
         # Red, not orange; and it says "Encar".
-        comp = lab[y:y + h, x:x + w] == i
         hue = hsv[y:y + h, x:x + w, 0][comp].astype(np.int32)
         if float(np.median(np.minimum(hue, 180 - hue))) > PLATE_MAX_HUE_OFF:
             continue
-        word = _plate_word_score(hsv[y:y + h, x:x + w], comp)
+        word = _plate_word_score(hsv[y:y + h, x:x + w], comp) if shaped else -1.0
+        if word < PLATE_WORD_SURE and turned and _plate_word_turned(img, lab == i) >= PLATE_TURNED_SURE:
+            return (x, y, w, h)
         if word < PLATE_WORD_MIN:
             continue
         if word < PLATE_WORD_SURE:
