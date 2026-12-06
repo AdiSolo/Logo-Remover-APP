@@ -96,7 +96,13 @@ LOGO = core.load_logo()
 # tried, not six (PLATE_TRY_BLOBS), and the long plate may measure 4.32
 # (PLATE_MAX_ASPECT). 47 more plates on the 6,095 originals, ten of them the
 # ones filled by hand after v21; none of the 2,230 taken before changed.
-ALGO_VERSION = os.environ.get("REBRAND_ALGO_VERSION", "23")
+# v24: a plate no red blob can give is found by its word (PLATE_ONRED_*). On a
+# red truck the plate and the bumper are one blob; bronze paint passes for red;
+# a plate in shadow is maroon and falls out of the mask in pieces. 18 such
+# placeholders were still on the live pickup list, most of them head-on and
+# large. On the 6,095 originals: those 18 more, none of the 2,277 taken before
+# lost or moved.
+ALGO_VERSION = os.environ.get("REBRAND_ALGO_VERSION", "24")
 
 # Optional API-key auth: set REBRAND_API_KEY in the environment to require it.
 API_KEY = os.environ.get("REBRAND_API_KEY")

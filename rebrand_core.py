@@ -473,6 +473,30 @@ PLATE_TURNED_MIN_W_FRAC = 0.040  # real: 0.041 and up
 PLATE_TURNED_MIN_ASPECT = 0.65   # real: 0.68 and up
 PLATE_TURNED_MAX_H_FRAC = 0.145  # real: 0.138 and under
 
+# ON RED. Every rule above starts from a red blob, and a blob is only a plate's
+# shape when what is round the plate is not red too. On a red truck the plate and
+# the bumper are one blob the size of the car; on a bronze one the paint passes for
+# red; a plate in shadow is maroon and falls out of the mask in pieces. Found on
+# the live photos after v23 by looking for the word itself with no blob asked for
+# first: 18 placeholders, most of them head-on, bright and large, on trucks filed
+# as clean (ten red Actyon Sports, two bronze, two red Rangers, a red Sierra, a
+# Master lit orange by the sun, and three maroon plates on a dark bumper).
+#
+# So when no blob gives a plate, the word is looked for first — pale lettering
+# standing in a red field — and the plate's box is fitted round it: on each side
+# the nearest strong edge beyond the lettering, or where the red ends if that
+# comes sooner. That box is then read with the same reader as every other plate.
+# Measured on the 3,818 originals where no blob gives a plate: the 18 read
+# 0.75-0.93 and their boxes are 0.094-0.150 of the photo wide. Of the 493 other
+# places the word is sighted at 0.50 or better (tail-lights, badges on red paint,
+# a red warning sticker) the best reads 0.65, and only two have a box 0.085 wide,
+# reading 0.52 and 0.37. Two of the 493 are real plates turned from the camera
+# (0.63 and 0.58, 0.075 and 0.066 wide): below both bars, and left to the brush.
+PLATE_ONRED_WORD_MIN = 0.50      # the first, coarse sighting of the word. Real: 0.556 and up
+PLATE_ONRED_SURE = 0.70          # the fitted box read by _plate_word_score. Real: 0.754 and up
+PLATE_ONRED_MIN_W_FRAC = 0.085   # real: 0.094 and up
+PLATE_ONRED_LETTER_H = (9, 11, 13, 15, 18, 21, 25, 29, 34, 40)   # letter heights tried, px
+
 _PLATE_WORD = None
 
 
@@ -606,6 +630,104 @@ def _plate_red_round(hsv, red, x, y, w, h):
     return float(int(same.sum()) - int(inner.sum())) / max(1, same.size - inner.size)
 
 
+def _plate_redish(hsv):
+    """Red as a field of colour, darker and duller than _red_mask asks: a plate in
+    shadow is maroon (value 45-60) and must still count as one field."""
+    hue = hsv[:, :, 0].astype(np.int32)
+    return (np.minimum(hue, 180 - hue) <= PLATE_MAX_HUE_OFF) & (hsv[:, :, 1] >= 90) & (hsv[:, :, 2] >= 45)
+
+
+def _plate_word_in_red(hsv, top):
+    """Where the word stands in a red field below `top`, with no shape asked of the
+    field: (score, x, y, tw, th), the box of the lettering in photo coordinates,
+    or a score of -1. A coarse sighting only — see _plate_on_red."""
+    T = _plate_word()
+    none = (-1.0, 0, 0, 0, 0)
+    if T is False:
+        return none
+    redish = _plate_redish(hsv[top:]).astype(np.uint8)
+    field = cv2.morphologyEx(redish, cv2.MORPH_CLOSE, cv2.getStructuringElement(cv2.MORPH_RECT, (15, 9)))
+    field = cv2.morphologyEx(field, cv2.MORPH_OPEN, cv2.getStructuringElement(cv2.MORPH_RECT, (25, 13)))  # a field, not a line
+    if int(field.sum()) < 400:
+        return none
+    ys, xs = np.nonzero(field)
+    y0, y1, x0, x1 = int(ys.min()), int(ys.max()) + 1, int(xs.min()), int(xs.max()) + 1
+    field = field[y0:y1, x0:x1]
+    letters = ((field > 0) & (redish[y0:y1, x0:x1] == 0) & (hsv[top + y0:top + y1, x0:x1, 1] < 150)).astype(np.float32)
+    best = none
+    for th in PLATE_ONRED_LETTER_H:
+        tw = int(round(T.shape[1] * th / T.shape[0]))
+        if tw >= letters.shape[1] or th >= letters.shape[0]:
+            continue
+        res = cv2.matchTemplate(letters, cv2.resize(T, (tw, th), interpolation=cv2.INTER_AREA), cv2.TM_CCOEFF_NORMED)
+        # The guard of _plate_word_score, for its reason: a window of plain field
+        # has no lettering in it, its score is 0/0, and that falls either way.
+        res[~np.isfinite(res) | (_wm_window_var(letters, tw, th) < WM_REG_MIN_WINDOW_VAR)] = -1.0
+        # only where the lettering lies inside the field
+        inside = cv2.boxFilter(field.astype(np.float32), -1, (tw, th), normalize=True, anchor=(0, 0))
+        res[inside[:res.shape[0], :res.shape[1]] < 0.85] = -1.0
+        _, mx, _, loc = cv2.minMaxLoc(res)
+        if mx > best[0]:
+            best = (float(mx), int(loc[0]) + x0, int(loc[1]) + y0 + top, tw, th)
+    return best
+
+
+def _plate_box_round_word(img, hsv, x, y, tw, th):
+    """The plate's box, fitted round its lettering: on each side the nearest strong
+    edge beyond the letters, or the place the red ends if that comes sooner (a
+    maroon plate on a black bumper has next to no edge; a red plate on a red
+    bumper has no end to the red). Searched only as far as a plate's margins go."""
+    H, W = img.shape[:2]
+    f = img.astype(np.float32)
+    gx = np.abs(cv2.Sobel(f, cv2.CV_32F, 1, 0, ksize=3)).max(axis=2)
+    gy = np.abs(cv2.Sobel(f, cv2.CV_32F, 0, 1, ksize=3)).max(axis=2)
+    redish = _plate_redish(hsv)
+    r0, r1 = max(0, int(y - 0.1 * th)), min(H, int(y + 1.1 * th))
+    c0, c1 = max(0, x), min(W, x + tw)
+    ex, ey = gx[r0:r1].mean(axis=0), gy[:, c0:c1].mean(axis=1)
+    rx, ry = redish[r0:r1].mean(axis=0), redish[:, c0:c1].mean(axis=1)
+
+    def side(edge, red, start, stop, step):
+        idx = [i for i in range(int(start), int(stop), step) if 0 <= i < len(edge)]
+        if not idx:
+            return int(np.clip(start, 0, len(edge) - 1))
+        e = np.array([edge[i] for i in idx])
+        at = int(np.argmax(e >= 0.6 * float(e.max())))
+        out = np.array([red[i] for i in idx]) < 0.5
+        if out.any():
+            at = min(at, int(np.argmax(out)))
+        return idx[at]
+
+    xl = side(ex, rx, x - 0.12 * tw, x - 1.15 * tw, -1)
+    xr = side(ex, rx, x + 1.12 * tw, x + 2.15 * tw, 1)
+    yt = side(ey, ry, y - 0.25 * th, y - 1.5 * th, -1)
+    yb = side(ey, ry, y + 1.25 * th, y + 2.5 * th, 1)
+    return int(xl), int(yt), int(xr - xl), int(yb - yt)
+
+
+def _plate_on_red(img, top, seen=None):
+    """A placeholder plate no red blob can give (PLATE_ONRED_*), or None. `seen`,
+    if given, is filled with what was measured — for audits, never for the answer."""
+    H, W = img.shape[:2]
+    hsv = cv2.cvtColor(img, cv2.COLOR_BGR2HSV)
+    s, x, y, tw, th = _plate_word_in_red(hsv, top)
+    if seen is not None:
+        seen.update(hunt=round(s, 3))
+    if s < PLATE_ONRED_WORD_MIN:
+        return None
+    bx, by, bw, bh = _plate_box_round_word(img, hsv, x, y, tw, th)
+    if bw < 8 or bh < 8:
+        return None
+    comp = _plate_redish(hsv[by:by + bh, bx:bx + bw])
+    word = _plate_word_score(hsv[by:by + bh, bx:bx + bw], comp) if comp.any() else -1.0
+    if seen is not None:
+        seen.update(word=[x, y, tw, th], box=[bx, by, bw, bh], soft=round(float(word), 3))
+    if (word < PLATE_ONRED_SURE or bw < PLATE_ONRED_MIN_W_FRAC * W or bw > 0.28 * W
+            or bh > PLATE_TURNED_MAX_H_FRAC * H or not PLATE_MIN_ASPECT <= bw / bh <= PLATE_MAX_ASPECT):
+        return None
+    return (bx, by, bw, bh)
+
+
 def detect_plate_box(img, red):
     """The red Encar placeholder plate in the lower half, or None. Blobs are
     tried largest first, so a tail-light bigger than the plate does not hide it.
@@ -674,7 +796,7 @@ def detect_plate_box(img, red):
                     or _plate_red_round(hsv, red, x, y, w, h) > PLATE_WEAK_MAX_RED_ROUND):
                 continue
         return (x, y, w, h)
-    return None
+    return _plate_on_red(img, top)
 
 
 # Fraction of the watermark box (from the top) treated as "text territory" — the
