@@ -27,9 +27,18 @@ POST /video                       -> start a reel render job (async)
                mileage, price, price_note, fuel, transmission, body,
                site_url}}
         -> 202 {"job_id": ...}. Requires hosting (STORAGE_*) configured.
-GET  /video/{job_id}              -> poll a reel render job
+GET  /video/{job_id}              -> poll a reel render job (either kind)
         -> {"status": "queued"|"processing"|"done"|"error", "url": ..., "error": ...}
         -> 404 if unknown (e.g. the container restarted mid-render — retry)
+POST /video-ai                    -> start an AI-reel assembly job (async)
+        JSON: {"clips": [https url, ...], "voice_mp3_base64": "<optional>",
+               "fields": {...same as /video},
+               "shots": [seconds or null, ...]   (optional, one per clip),
+               "callouts": [{"text", "sub", "big", "start", "end"}, ...]  (optional)}
+        Each entry of clips is a short video made elsewhere or a photo (which
+        gets a slow zoom); this joins them with hard cuts under our text, logo
+        and end card. With "shots" each cut lands where it was asked for.
+        -> 202 {"job_id": ...}, polled through GET /video/{job_id}.
 
 Run:
     .venv-lama/bin/uvicorn api:app --host 0.0.0.0 --port 8000
@@ -53,6 +62,7 @@ from pydantic import BaseModel
 
 import rebrand_core as core
 import video_core
+import video_ai_core
 import storage
 
 app = FastAPI(title="Car Image Rebrand API", version="1.0")
@@ -452,3 +462,93 @@ def video_status_endpoint(job_id: str, _auth: None = Depends(require_key)):
     if job is None:
         raise HTTPException(status_code=404, detail="unknown job_id (lost on restart, or never existed)")
     return {"status": job["status"], "url": job["url"], "error": job["error"]}
+
+
+# ---------------------------------------------------------------------------
+# AI reel: the same job store, queue and poll endpoint as the slideshow reel
+# above, and a different renderer. Its input is finished video clips (bought
+# by the app from a video model, one per photo), not photos — see
+# video_ai_core.py for why this is a module of its own.
+# ---------------------------------------------------------------------------
+
+class VideoCallout(BaseModel):
+    text: str
+    sub: Optional[str] = None
+    big: bool = False
+    # Seconds from the reel's first frame.
+    start: float
+    end: float
+
+
+class VideoAiRequest(BaseModel):
+    # Clips and photos, in the order shown. A photo is given a slow zoom.
+    clips: list[str]
+    fields: VideoFields
+    voice_mp3_base64: Optional[str] = None
+    # Carried for the log only, as in VideoRequest.
+    voice_script: Optional[str] = None
+    # Seconds each shot stays on screen, in the order of `clips`; None or
+    # absent = the shot's own length.
+    shots: Optional[list[Optional[float]]] = None
+    # Text that appears as the narration says it.
+    callouts: Optional[list[VideoCallout]] = None
+
+
+def _run_video_ai_job(
+    job_id: str,
+    clips: list[str],
+    fields: dict,
+    voice_b64: Optional[str] = None,
+    shots: Optional[list] = None,
+    callouts: Optional[list[dict]] = None,
+) -> None:
+    """Background thread, plain `def` for the reason given at _run_video_job.
+    Shares _VIDEO_SEMAPHORE with it: both are one ffmpeg encode on a CPU-only
+    box, and two at once would only make each slower."""
+    with _VIDEO_JOBS_LOCK:
+        _VIDEO_JOBS[job_id]["status"] = "processing"
+    try:
+        with _VIDEO_SEMAPHORE:
+            with TemporaryDirectory(prefix=f"reel-ai-{job_id}-") as tmp:
+                voice_path = None
+                if voice_b64:
+                    try:
+                        voice_path = Path(tmp) / "voice.mp3"
+                        voice_path.write_bytes(base64.b64decode(voice_b64))
+                    except Exception:
+                        voice_path = None
+                out_path = video_ai_core.render_ai_reel(clips, fields, Path(tmp), voice_path, shots, callouts)
+                data = out_path.read_bytes()
+                key = storage.make_key(f"{job_id}|ai{video_ai_core.AI_ALGO_VERSION}", "mp4")
+                url = storage.upload(key, data, "video/mp4")
+        with _VIDEO_JOBS_LOCK:
+            _VIDEO_JOBS[job_id]["status"] = "done"
+            _VIDEO_JOBS[job_id]["url"] = url
+    except Exception as e:
+        with _VIDEO_JOBS_LOCK:
+            _VIDEO_JOBS[job_id]["status"] = "error"
+            _VIDEO_JOBS[job_id]["error"] = str(e)[-2000:]
+
+
+@app.post("/video-ai", status_code=202)
+async def start_video_ai_endpoint(
+    payload: VideoAiRequest,
+    background_tasks: BackgroundTasks,
+    _auth: None = Depends(require_key),
+):
+    if not storage.is_configured():
+        raise HTTPException(status_code=503, detail="hosting not configured (set STORAGE_* env)")
+    if len(payload.clips) < video_ai_core.MIN_CLIPS:
+        raise HTTPException(status_code=400, detail=f"at least {video_ai_core.MIN_CLIPS} clip is required")
+    if len(payload.clips) > video_ai_core.MAX_CLIPS:
+        raise HTTPException(status_code=400, detail=f"at most {video_ai_core.MAX_CLIPS} clips")
+
+    _prune_video_jobs()
+    job_id = uuid.uuid4().hex
+    with _VIDEO_JOBS_LOCK:
+        _VIDEO_JOBS[job_id] = {"status": "queued", "url": None, "error": None, "created_at": time.time()}
+    background_tasks.add_task(
+        _run_video_ai_job, job_id, payload.clips, payload.fields.model_dump(), payload.voice_mp3_base64,
+        payload.shots, [c.model_dump() for c in payload.callouts] if payload.callouts else None,
+    )
+    return {"job_id": job_id}
